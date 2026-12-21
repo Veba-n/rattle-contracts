@@ -98,6 +98,21 @@ cargo rattle-contracts doctor
 - `cargo rattle-contracts proptest` and `cargo rattle-contracts kani` lower public free/static contracted functions with primitive/slice/collection types (`&self` methods and custom structs are reported as `// SKIPPED`). Running generated files requires adding `proptest = "1"` (dev-dep) or installing `kani-verifier`.
 - `crates/rattle-lint` (`RUSTC_WORKSPACE_WRAPPER`) and downstream compilation with `--features core-contracts` require a nightly toolchain with `rustc-dev` (`cargo rattle-contracts doctor` checks readiness).
 
+## Agent Plugin (Antigravity & Claude Code)
+
+Install the bundled [`rattle-contracts` plugin/skill](plugins/rattle-contracts) to let coding agents scaffold contracts, enforce ratchet baselines, and inspect IR diffs automatically:
+
+```text
+# Claude Code
+/plugin marketplace add Veba-n/rattle-contracts
+/plugin install rattle-contracts@rattle-contracts
+```
+
+```sh
+# Antigravity (or standalone Claude Code skill)
+sh plugins/rattle-contracts/install.sh both
+```
+
 ## License
 
 Dual-licensed under `MIT OR Apache-2.0`.

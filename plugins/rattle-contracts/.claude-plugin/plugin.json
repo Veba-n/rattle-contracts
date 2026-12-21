@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin.json",
+  "name": "rattle-contracts",
+  "version": "0.3.0",
+  "description": "Design-by-Contract workflow for Rust (MSRV 1.88+) using rattle-contracts and cargo-rattle-contracts.",
+  "author": {
+    "name": "Veba-n",
+    "url": "https://github.com/Veba-n"
+  },
+  "homepage": "https://github.com/Veba-n/rattle-contracts",
+  "repository": "https://github.com/Veba-n/rattle-contracts",
+  "license": "MIT OR Apache-2.0",
+  "keywords": ["rust", "contracts", "design-by-contract", "verification", "no-std"],
+  "skills": "./skills/"
+}

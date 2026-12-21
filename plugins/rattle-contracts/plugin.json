@@ -1,0 +1,17 @@
+{
+  "name": "rattle-contracts",
+  "displayName": "Rattle Contracts (Rust DbC)",
+  "version": "0.3.0",
+  "description": "Design-by-Contract workflow for Rust (MSRV 1.88+): scaffold rattle.toml/CI, author pure requires/ensures/invariant/spec/opaque contracts, enforce ratchet baselines, inspect IR diffs, and generate proptest/Kani harnesses.",
+  "author": {
+    "name": "Veba-n",
+    "url": "https://github.com/Veba-n"
+  },
+  "homepage": "https://github.com/Veba-n/rattle-contracts",
+  "repository": "https://github.com/Veba-n/rattle-contracts",
+  "suggestedPrompts": [
+    "Set up rattle-contracts and CI checks in this Rust project with a baseline ratchet",
+    "Audit public functions in this crate with cargo rattle-contracts check and fix missing contracts",
+    "Generate a contract boundary map and PR diff manifest for my recent changes"
+  ]
+}
