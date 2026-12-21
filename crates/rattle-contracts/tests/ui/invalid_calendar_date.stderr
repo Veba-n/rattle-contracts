@@ -1,0 +1,5 @@
+error: `expires` must use `YYYY-MM-DD` format
+ --> tests/ui/invalid_calendar_date.rs:3:55
+  |
+3 | #[exempt(reason = "valid long reason here", expires = "2026-02-31")]
+  |                                                       ^^^^^^^^^^^^

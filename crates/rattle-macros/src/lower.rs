@@ -1,0 +1,851 @@
+use proc_macro2::{Span, TokenStream};
+use quote::{quote, quote_spanned};
+use syn::spanned::Spanned;
+use syn::visit::{self, Visit};
+use syn::visit_mut::{self, VisitMut};
+use syn::{Attribute, Block, Expr, FnArg, ImplItem, Item, ItemFn, ReturnType, Stmt, Type};
+
+use crate::parse::{
+    Clause, OldExtractor, ParsedContracts, find_bare_ident, parse_clause, parse_contract_args,
+    parse_exempt_args,
+};
+
+fn rattle_attr_name(attr: &Attribute) -> Option<String> {
+    let segs = &attr.path().segments;
+    if segs.is_empty() {
+        return None;
+    }
+    if segs.len() == 1 {
+        return Some(segs[0].ident.to_string());
+    }
+    if segs.len() == 2 {
+        let prefix = segs[0].ident.to_string();
+        if prefix == "rattle_contracts" || prefix == "rattle_macros" {
+            return Some(segs[1].ident.to_string());
+        }
+    }
+    if segs.len() == 3 && segs[0].ident == "rattle_contracts" && segs[1].ident == "prelude" {
+        return Some(segs[2].ident.to_string());
+    }
+    None
+}
+
+fn coalesce_fn_attrs(attrs: &mut Vec<Attribute>, acc: &mut ParsedContracts) -> syn::Result<bool> {
+    let mut keep = Vec::with_capacity(attrs.len());
+    let mut has_exempt = false;
+    for attr in attrs.drain(..) {
+        match rattle_attr_name(&attr).as_deref() {
+            Some("requires") => {
+                let ts = attr.meta.require_list()?.tokens.clone();
+                acc.requires.push(parse_clause(ts, false)?);
+            }
+            Some("ensures") => {
+                let ts = attr.meta.require_list()?.tokens.clone();
+                acc.ensures.push(parse_clause(ts, true)?);
+            }
+            Some("invariant") => {
+                let ts = attr.meta.require_list()?.tokens.clone();
+                acc.invariants.push(parse_clause(ts, false)?);
+            }
+            Some("contract") => {
+                let ts = attr.meta.require_list()?.tokens.clone();
+                let inner = parse_contract_args(ts)?;
+                acc.requires.extend(inner.requires);
+                acc.ensures.extend(inner.ensures);
+                acc.invariants.extend(inner.invariants);
+                acc.specs.extend(inner.specs);
+            }
+            Some("exempt") => {
+                has_exempt = true;
+                keep.push(attr);
+            }
+            _ => keep.push(attr),
+        }
+    }
+    *attrs = keep;
+    Ok(has_exempt)
+}
+
+fn emit_check(kind_ident: &str, fn_name: &str, clause: &Clause) -> TokenStream {
+    let kind = syn::Ident::new(kind_ident, clause.span);
+    let expr = &clause.expr;
+    let rendered = &clause.rendered;
+    let msg_tokens = match &clause.message {
+        Some(m) => quote!(::core::option::Option::Some(#m)),
+        None => quote!(::core::option::Option::None),
+    };
+    quote_spanned! {clause.span=>
+        #[allow(
+            clippy::nonminimal_bool,
+            clippy::overly_complex_bool_expr,
+            clippy::neg_cmp_op_on_partial_ord,
+            clippy::bool_comparison,
+            unused_parens
+        )]
+        if !(#expr) {
+            ::rattle_contracts::__core::handle_violation(
+                ::rattle_contracts::__core::ContractViolation {
+                    kind: ::rattle_contracts::__core::ClauseKind::#kind,
+                    function: #fn_name,
+                    file: ::core::file!(),
+                    line: ::core::line!(),
+                    column: ::core::column!(),
+                    expression: #rendered,
+                    message: #msg_tokens,
+                },
+            );
+        }
+    }
+}
+
+fn emit_type_invariant_check(
+    kind_label: &str,
+    fn_name: &str,
+    target: TokenStream,
+    span: Span,
+) -> TokenStream {
+    let msg = format!("type invariant failed ({kind_label})");
+    quote_spanned! {span=>
+        if !::rattle_contracts::__core::Invariant::check_invariant(#target) {
+            ::rattle_contracts::__core::handle_violation(
+                ::rattle_contracts::__core::ContractViolation {
+                    kind: ::rattle_contracts::__core::ClauseKind::Invariant,
+                    function: #fn_name,
+                    file: ::core::file!(),
+                    line: ::core::line!(),
+                    column: ::core::column!(),
+                    expression: "self.check_invariant()",
+                    message: ::core::option::Option::Some(#msg),
+                },
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SelfReceiver {
+    None,
+    Ref,
+    MutRef,
+    Owned,
+}
+
+fn detect_self_receiver(sig: &syn::Signature) -> SelfReceiver {
+    match sig.inputs.first() {
+        Some(FnArg::Receiver(r)) => {
+            if r.reference.is_some() {
+                if r.mutability.is_some() {
+                    SelfReceiver::MutRef
+                } else {
+                    SelfReceiver::Ref
+                }
+            } else {
+                SelfReceiver::Owned
+            }
+        }
+        _ => SelfReceiver::None,
+    }
+}
+
+fn has_param_named(sig: &syn::Signature, name: &str) -> bool {
+    sig.inputs.iter().any(|arg| match arg {
+        FnArg::Typed(pt) => matches!(&*pt.pat, syn::Pat::Ident(pi) if pi.ident == name),
+        FnArg::Receiver(_) => false,
+    })
+}
+
+fn returns_impl_trait(ret_ty: &Type) -> bool {
+    let mut finder = ImplTraitFinder(false);
+    finder.visit_type(ret_ty);
+    finder.0
+}
+
+struct ImplTraitFinder(bool);
+impl Visit<'_> for ImplTraitFinder {
+    fn visit_type_impl_trait(&mut self, _: &syn::TypeImplTrait) {
+        self.0 = true;
+    }
+}
+
+fn returns_self_kind(output: &ReturnType) -> ReturnSelfKind {
+    let ReturnType::Type(_, ty) = output else {
+        return ReturnSelfKind::None;
+    };
+    if is_self_type(ty) {
+        return ReturnSelfKind::Direct;
+    }
+    if let Type::Path(tp) = &**ty
+        && let Some(last) = tp.path.segments.last()
+    {
+        if last.ident == "Option"
+            && let syn::PathArguments::AngleBracketed(ab) = &last.arguments
+            && let Some(syn::GenericArgument::Type(inner)) = ab.args.first()
+            && is_self_type(inner)
+        {
+            return ReturnSelfKind::Option;
+        }
+        if last.ident == "Result"
+            && let syn::PathArguments::AngleBracketed(ab) = &last.arguments
+            && let Some(syn::GenericArgument::Type(inner)) = ab.args.first()
+            && is_self_type(inner)
+        {
+            return ReturnSelfKind::Result;
+        }
+    }
+    ReturnSelfKind::None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReturnSelfKind {
+    None,
+    Direct,
+    Option,
+    Result,
+}
+
+fn is_self_type(ty: &Type) -> bool {
+    matches!(ty, Type::Path(tp) if tp.qself.is_none() && tp.path.is_ident("Self"))
+}
+
+/// Lowers a function annotated with `#[contract]`, `#[requires]`, `#[ensures]`, or `#[invariant]`.
+pub fn lower_fn(item_fn: ItemFn, initial: ParsedContracts) -> syn::Result<TokenStream> {
+    lower_fn_with_type_invariant(item_fn, initial, false)
+}
+
+fn lower_fn_with_type_invariant(
+    mut item_fn: ItemFn,
+    mut contracts: ParsedContracts,
+    check_type_invariant: bool,
+) -> syn::Result<TokenStream> {
+    if let Some(constness) = item_fn.sig.constness {
+        return Err(syn::Error::new_spanned(
+            constness,
+            "rattle runtime contracts are unsupported on `const fn`; use `#[exempt(reason = \"const fn; runtime check unsupported in const context\")]`",
+        ));
+    }
+
+    let _has_exempt = coalesce_fn_attrs(&mut item_fn.attrs, &mut contracts)?;
+    let fn_name = item_fn.sig.ident.to_string();
+
+    if !contracts.ensures.is_empty() && has_param_named(&item_fn.sig, "ret") {
+        return Err(syn::Error::new_spanned(
+            &item_fn.sig.inputs,
+            "parameter named `ret` conflicts with `#[ensures]` return binding `ret`; rename the parameter",
+        ));
+    }
+
+    let is_unit_return = match &item_fn.sig.output {
+        ReturnType::Default => true,
+        ReturnType::Type(_, ty) => matches!(&**ty, Type::Tuple(t) if t.elems.is_empty()),
+    };
+    if is_unit_return {
+        for clause in &contracts.ensures {
+            if let Some(span) = find_bare_ident(&clause.expr, "ret") {
+                return Err(syn::Error::new(
+                    span,
+                    "`ret` cannot be used in `#[ensures]` on a unit `()` function",
+                ));
+            }
+        }
+    }
+
+    let self_recv = detect_self_receiver(&item_fn.sig);
+    if matches!(self_recv, SelfReceiver::None) {
+        for inv in &contracts.invariants {
+            if let Some(span) = find_bare_ident(&inv.expr, "self") {
+                return Err(syn::Error::new(
+                    span,
+                    "`#[invariant]` references `self`, which does not exist on a function without a `self` receiver",
+                ));
+            }
+        }
+    }
+
+    // Rewrite `#[loop_invariant(...)]` attributes on loops inside the body.
+    let mut loop_rewriter = LoopInvariantRewriter::new(fn_name.clone());
+    loop_rewriter.visit_block_mut(&mut item_fn.block);
+    if let Some(err) = loop_rewriter.err {
+        return Err(err);
+    }
+
+    // Extract `old(...)` snapshot bindings across all `ensures` clauses.
+    let mut core_ensures_candidates: Vec<Expr> = Vec::new();
+    let mut old_extractor = OldExtractor::new();
+    for clause in &mut contracts.ensures {
+        let before = old_extractor.bindings.len();
+        old_extractor.visit_expr_mut(&mut clause.expr);
+        if let Some(err) = old_extractor.err.take() {
+            return Err(err);
+        }
+        if cfg!(feature = "core-contracts") && old_extractor.bindings.len() == before {
+            core_ensures_candidates.push(clause.expr.clone());
+        }
+    }
+
+    let ret_self = returns_self_kind(&item_fn.sig.output);
+
+    let mut entry_checks = Vec::new();
+    let mut exit_checks = Vec::new();
+
+    if check_type_invariant {
+        match self_recv {
+            SelfReceiver::Ref | SelfReceiver::MutRef => {
+                entry_checks.push(emit_type_invariant_check(
+                    "entry",
+                    &fn_name,
+                    quote!(self),
+                    item_fn.sig.span(),
+                ));
+                exit_checks.push(emit_type_invariant_check(
+                    "exit",
+                    &fn_name,
+                    quote!(self),
+                    item_fn.sig.span(),
+                ));
+            }
+            SelfReceiver::Owned => {
+                entry_checks.push(emit_type_invariant_check(
+                    "entry",
+                    &fn_name,
+                    quote!(&self),
+                    item_fn.sig.span(),
+                ));
+            }
+            SelfReceiver::None => {}
+        }
+        match ret_self {
+            ReturnSelfKind::Direct => {
+                let check = emit_type_invariant_check(
+                    "constructor exit",
+                    &fn_name,
+                    quote!(&ret),
+                    item_fn.sig.span(),
+                );
+                exit_checks.push(check);
+            }
+            ReturnSelfKind::Option => {
+                let check = emit_type_invariant_check(
+                    "constructor exit",
+                    &fn_name,
+                    quote!(__rattle_ok),
+                    item_fn.sig.span(),
+                );
+                exit_checks.push(quote! {
+                    if let ::core::option::Option::Some(ref __rattle_ok) = ret {
+                        #check
+                    }
+                });
+            }
+            ReturnSelfKind::Result => {
+                let check = emit_type_invariant_check(
+                    "constructor exit",
+                    &fn_name,
+                    quote!(__rattle_ok),
+                    item_fn.sig.span(),
+                );
+                exit_checks.push(quote! {
+                    if let ::core::result::Result::Ok(ref __rattle_ok) = ret {
+                        #check
+                    }
+                });
+            }
+            ReturnSelfKind::None => {}
+        }
+    }
+
+    for inv in &contracts.invariants {
+        if matches!(
+            self_recv,
+            SelfReceiver::Ref | SelfReceiver::MutRef | SelfReceiver::Owned
+        ) {
+            entry_checks.push(emit_check("Invariant", &fn_name, inv));
+        }
+        if matches!(self_recv, SelfReceiver::Ref | SelfReceiver::MutRef) {
+            exit_checks.push(emit_check("Invariant", &fn_name, inv));
+        }
+    }
+
+    for req in &contracts.requires {
+        entry_checks.push(emit_check("Requires", &fn_name, req));
+    }
+
+    let old_bindings: Vec<TokenStream> = old_extractor
+        .bindings
+        .iter()
+        .map(|b| {
+            let id = &b.ident;
+            let expr = &b.expr;
+            quote! {
+                let #id = {
+                    use ::rattle_contracts::__core::{CloneCapture as _, CopyCapture as _};
+                    (&::rattle_contracts::__core::OldCapture(&(#expr))).__rattle_capture()
+                };
+            }
+        })
+        .collect();
+
+    for ens in &contracts.ensures {
+        exit_checks.push(emit_check("Ensures", &fn_name, ens));
+    }
+
+    let needs_old = !old_bindings.is_empty();
+    let original_block = &item_fn.block;
+    let is_async = item_fn.sig.asyncness.is_some();
+
+    let ret_annot = match &item_fn.sig.output {
+        ReturnType::Default => quote!(),
+        ReturnType::Type(_, ty) if returns_impl_trait(ty) => quote!(),
+        ReturnType::Type(_, ty) => quote!(-> #ty),
+    };
+
+    let body_call = if is_async {
+        quote! {
+            #[allow(clippy::redundant_closure_call)]
+            let ret = (async || #ret_annot #original_block)().await;
+        }
+    } else {
+        quote! {
+            #[allow(clippy::redundant_closure_call)]
+            let ret = (|| #ret_annot #original_block)();
+        }
+    };
+
+    let new_block: Block = if !needs_old {
+        syn::parse_quote!({
+            if ::rattle_contracts::__core::CHECKS_ENABLED {
+                #(#entry_checks)*
+            }
+            #body_call
+            if ::rattle_contracts::__core::CHECKS_ENABLED {
+                #(#exit_checks)*
+            }
+            ret
+        })
+    } else {
+        let old_tuple_idents: Vec<&syn::Ident> =
+            old_extractor.bindings.iter().map(|b| &b.ident).collect();
+        let old_none_tuple: Vec<TokenStream> = old_extractor
+            .bindings
+            .iter()
+            .map(|_| quote!(::core::option::Option::None))
+            .collect();
+        syn::parse_quote!({
+            let (#(#old_tuple_idents,)*) = if ::rattle_contracts::__core::CHECKS_ENABLED {
+                #(#entry_checks)*
+                #(#old_bindings)*
+                (#(::core::option::Option::Some(#old_tuple_idents),)*)
+            } else {
+                (#(#old_none_tuple,)*)
+            };
+            #body_call
+            if ::rattle_contracts::__core::CHECKS_ENABLED {
+                #(
+                    let #old_tuple_idents = #old_tuple_idents
+                        .expect("rattle internal error: old() snapshot missing when checks enabled");
+                )*
+                #(#exit_checks)*
+            }
+            ret
+        })
+    };
+
+    *item_fn.block = new_block;
+
+    #[cfg(feature = "core-contracts")]
+    {
+        for req in &contracts.requires {
+            let expr = &req.expr;
+            item_fn
+                .attrs
+                .push(syn::parse_quote!(#[::core::contracts::requires(#expr)]));
+        }
+        for ens_expr in &core_ensures_candidates {
+            item_fn
+                .attrs
+                .push(syn::parse_quote!(#[::core::contracts::ensures(|ret| #ens_expr)]));
+        }
+    }
+    #[cfg(not(feature = "core-contracts"))]
+    let _ = core_ensures_candidates;
+
+    Ok(quote!(#item_fn))
+}
+
+/// Lowers `#[invariant(...)]` placed on a `struct`, `enum`, `impl`, or `fn`.
+pub fn lower_invariant_item(attr: TokenStream, item: Item) -> syn::Result<TokenStream> {
+    match item {
+        Item::Fn(item_fn) => {
+            let clause = parse_clause(attr, false)?;
+            let mut contracts = ParsedContracts::default();
+            contracts.invariants.push(clause);
+            lower_fn(item_fn, contracts)
+        }
+        Item::Struct(mut item_struct) => {
+            let mut clauses = vec![parse_clause(attr, false)?];
+            collect_type_invariants(&mut item_struct.attrs, &mut clauses)?;
+            let impl_block =
+                build_type_invariant_impl(&item_struct.ident, &item_struct.generics, &clauses);
+            Ok(quote! {
+                #item_struct
+                #impl_block
+            })
+        }
+        Item::Enum(mut item_enum) => {
+            let mut clauses = vec![parse_clause(attr, false)?];
+            collect_type_invariants(&mut item_enum.attrs, &mut clauses)?;
+            let impl_block =
+                build_type_invariant_impl(&item_enum.ident, &item_enum.generics, &clauses);
+            Ok(quote! {
+                #item_enum
+                #impl_block
+            })
+        }
+        Item::Impl(mut item_impl) => {
+            if !attr.is_empty() {
+                return Err(syn::Error::new(
+                    Span::call_site(),
+                    "`#[invariant]` on an `impl` block takes no arguments (it enforces the type's `Invariant` trait impl)",
+                ));
+            }
+            let mut new_items = Vec::with_capacity(item_impl.items.len());
+            for it in item_impl.items.drain(..) {
+                match it {
+                    ImplItem::Fn(m) => {
+                        let has_exempt = m
+                            .attrs
+                            .iter()
+                            .any(|a| rattle_attr_name(a).as_deref() == Some("exempt"));
+                        let is_const = m.sig.constness.is_some();
+                        if has_exempt || is_const {
+                            // Validate exempt attrs if present; skip runtime injection.
+                            for a in &m.attrs {
+                                if rattle_attr_name(a).as_deref() == Some("exempt") {
+                                    let _ =
+                                        parse_exempt_args(a.meta.require_list()?.tokens.clone())?;
+                                }
+                            }
+                            new_items.push(ImplItem::Fn(m));
+                        } else {
+                            let synthetic = ItemFn {
+                                attrs: m.attrs,
+                                vis: m.vis,
+                                sig: m.sig,
+                                block: Box::new(m.block),
+                            };
+                            let lowered_ts = lower_fn_with_type_invariant(
+                                synthetic,
+                                ParsedContracts::default(),
+                                true,
+                            )?;
+                            let lowered_fn: ItemFn = syn::parse2(lowered_ts)?;
+                            new_items.push(ImplItem::Fn(syn::ImplItemFn {
+                                attrs: lowered_fn.attrs,
+                                vis: lowered_fn.vis,
+                                defaultness: m.defaultness,
+                                sig: lowered_fn.sig,
+                                block: *lowered_fn.block,
+                            }));
+                        }
+                    }
+                    other => new_items.push(other),
+                }
+            }
+            item_impl.items = new_items;
+            Ok(quote!(#item_impl))
+        }
+        other => Err(syn::Error::new_spanned(
+            other,
+            "`#[invariant]` is supported on `struct`, `enum`, `impl`, and `fn` items",
+        )),
+    }
+}
+
+fn collect_type_invariants(
+    attrs: &mut Vec<Attribute>,
+    clauses: &mut Vec<Clause>,
+) -> syn::Result<()> {
+    let mut keep = Vec::with_capacity(attrs.len());
+    for attr in attrs.drain(..) {
+        if rattle_attr_name(&attr).as_deref() == Some("invariant") {
+            let ts = attr.meta.require_list()?.tokens.clone();
+            clauses.push(parse_clause(ts, false)?);
+        } else {
+            keep.push(attr);
+        }
+    }
+    *attrs = keep;
+    Ok(())
+}
+
+fn build_type_invariant_impl(
+    ident: &syn::Ident,
+    generics: &syn::Generics,
+    clauses: &[Clause],
+) -> TokenStream {
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    let exprs: Vec<&Expr> = clauses.iter().map(|c| &c.expr).collect();
+    quote! {
+        impl #impl_generics ::rattle_contracts::__core::Invariant for #ident #ty_generics #where_clause {
+            fn check_invariant(&self) -> bool {
+                #((#exprs))&&*
+            }
+        }
+    }
+}
+
+/// Validates `#[spec_fn]` signatures and bodies against basic impure constructs.
+pub fn validate_spec_fn(item_fn: ItemFn) -> syn::Result<TokenStream> {
+    if let Some(asyncness) = item_fn.sig.asyncness {
+        return Err(syn::Error::new_spanned(
+            asyncness,
+            "`#[spec_fn]` must be synchronous and pure",
+        ));
+    }
+    for input in &item_fn.sig.inputs {
+        match input {
+            FnArg::Receiver(r) if r.reference.is_some() && r.mutability.is_some() => {
+                return Err(syn::Error::new_spanned(
+                    r,
+                    "`#[spec_fn]` cannot take `&mut self`",
+                ));
+            }
+            FnArg::Typed(pt) => {
+                let mut checker = MutRefFinder(None);
+                checker.visit_type(&pt.ty);
+                if let Some(span) = checker.0 {
+                    return Err(syn::Error::new(
+                        span,
+                        "`#[spec_fn]` cannot take mutable references (`&mut`)",
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut unsafe_checker = UnsafeFinder(None);
+    unsafe_checker.visit_block(&item_fn.block);
+    if let Some(span) = unsafe_checker.0 {
+        return Err(syn::Error::new(
+            span,
+            "`#[spec_fn]` cannot contain `unsafe` blocks",
+        ));
+    }
+    Ok(quote!(#item_fn))
+}
+
+struct MutRefFinder(Option<Span>);
+impl Visit<'_> for MutRefFinder {
+    fn visit_type_reference(&mut self, node: &syn::TypeReference) {
+        if self.0.is_none() && node.mutability.is_some() {
+            self.0 = Some(node.span());
+        }
+        visit::visit_type_reference(self, node);
+    }
+}
+
+struct UnsafeFinder(Option<Span>);
+impl Visit<'_> for UnsafeFinder {
+    fn visit_expr_unsafe(&mut self, node: &syn::ExprUnsafe) {
+        if self.0.is_none() {
+            self.0 = Some(node.unsafe_token.span());
+        }
+    }
+}
+
+/// Rewrites `#[loop_invariant(...)]` attributes on loops inside contracted functions.
+struct LoopInvariantRewriter {
+    fn_name: String,
+    counter: usize,
+    err: Option<syn::Error>,
+}
+
+impl LoopInvariantRewriter {
+    fn new(fn_name: String) -> Self {
+        Self {
+            fn_name,
+            counter: 0,
+            err: None,
+        }
+    }
+
+    fn take_loop_invariants(&mut self, attrs: &mut Vec<Attribute>) -> Vec<Clause> {
+        let mut keep = Vec::with_capacity(attrs.len());
+        let mut invs = Vec::new();
+        for attr in attrs.drain(..) {
+            if rattle_attr_name(&attr).as_deref() == Some("loop_invariant") {
+                match attr.meta.require_list() {
+                    Ok(list) => match parse_clause(list.tokens.clone(), false) {
+                        Ok(c) => invs.push(c),
+                        Err(e) => {
+                            self.err = Some(e);
+                            return Vec::new();
+                        }
+                    },
+                    Err(e) => {
+                        self.err = Some(e);
+                        return Vec::new();
+                    }
+                }
+            } else {
+                keep.push(attr);
+            }
+        }
+        *attrs = keep;
+        invs
+    }
+
+    fn wrap_loop_body(
+        &mut self,
+        body: &mut Block,
+        loop_label: &mut Option<syn::Label>,
+        invs: &[Clause],
+    ) {
+        let id = self.counter;
+        self.counter += 1;
+        let orig_label_name = loop_label.as_ref().map(|l| l.name.ident.to_string());
+        let outer_lifetime = match loop_label {
+            Some(l) => l.name.clone(),
+            None => {
+                let lt = syn::Lifetime::new(&format!("'__rattle_loop_{id}"), Span::call_site());
+                *loop_label = Some(syn::Label {
+                    name: lt.clone(),
+                    colon_token: syn::Token![:](Span::call_site()),
+                });
+                lt
+            }
+        };
+        let iter_ident = syn::Ident::new(&format!("__rattle_iter_{id}"), Span::call_site());
+        let iter_lifetime = syn::Lifetime::new(&format!("'__rattle_iter_{id}"), Span::call_site());
+        let mut cr = LoopControlRewriter {
+            iter_label: iter_ident,
+            outer_lifetime,
+            orig_outer_label: orig_label_name,
+            depth: 0,
+        };
+        cr.visit_block_mut(body);
+        let checks: Vec<TokenStream> = invs
+            .iter()
+            .map(|c| emit_check("LoopInvariant", &self.fn_name, c))
+            .collect();
+        let inner_stmts = &body.stmts;
+        *body = syn::parse_quote!({
+            #iter_lifetime: {
+                #(#inner_stmts)*
+            }
+            if ::rattle_contracts::__core::CHECKS_ENABLED {
+                #(#checks)*
+            }
+        });
+    }
+}
+
+impl VisitMut for LoopInvariantRewriter {
+    fn visit_expr_mut(&mut self, expr: &mut Expr) {
+        if self.err.is_some() {
+            return;
+        }
+        // Visit nested expressions first so inner loop invariants are processed cleanly.
+        visit_mut::visit_expr_mut(self, expr);
+        if self.err.is_some() {
+            return;
+        }
+
+        let invs = match expr {
+            Expr::Loop(l) => self.take_loop_invariants(&mut l.attrs),
+            Expr::While(w) => self.take_loop_invariants(&mut w.attrs),
+            Expr::ForLoop(f) => self.take_loop_invariants(&mut f.attrs),
+            _ => return,
+        };
+        if self.err.is_some() || invs.is_empty() {
+            return;
+        }
+
+        match expr {
+            Expr::Loop(l) => self.wrap_loop_body(&mut l.body, &mut l.label, &invs),
+            Expr::While(w) => self.wrap_loop_body(&mut w.body, &mut w.label, &invs),
+            Expr::ForLoop(f) => self.wrap_loop_body(&mut f.body, &mut f.label, &invs),
+            _ => unreachable!(),
+        }
+
+        let checks: Vec<TokenStream> = invs
+            .iter()
+            .map(|c| emit_check("LoopInvariant", &self.fn_name, c))
+            .collect();
+        let loop_expr = expr.clone();
+        *expr = syn::parse_quote!({
+            if ::rattle_contracts::__core::CHECKS_ENABLED {
+                #(#checks)*
+            }
+            #[allow(unused_labels)]
+            let __rattle_loop_val = #loop_expr;
+            if ::rattle_contracts::__core::CHECKS_ENABLED {
+                #(#checks)*
+            }
+            __rattle_loop_val
+        });
+    }
+
+    fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+        visit_mut::visit_stmt_mut(self, stmt);
+    }
+}
+
+struct LoopControlRewriter {
+    iter_label: syn::Ident,
+    outer_lifetime: syn::Lifetime,
+    orig_outer_label: Option<String>,
+    depth: usize,
+}
+
+impl VisitMut for LoopControlRewriter {
+    fn visit_expr_loop_mut(&mut self, node: &mut syn::ExprLoop) {
+        self.depth += 1;
+        visit_mut::visit_expr_loop_mut(self, node);
+        self.depth -= 1;
+    }
+
+    fn visit_expr_while_mut(&mut self, node: &mut syn::ExprWhile) {
+        self.depth += 1;
+        visit_mut::visit_expr_while_mut(self, node);
+        self.depth -= 1;
+    }
+
+    fn visit_expr_for_loop_mut(&mut self, node: &mut syn::ExprForLoop) {
+        self.depth += 1;
+        visit_mut::visit_expr_for_loop_mut(self, node);
+        self.depth -= 1;
+    }
+
+    fn visit_expr_mut(&mut self, node: &mut Expr) {
+        if let Expr::Continue(c) = node {
+            let matches_target = match &c.label {
+                None => self.depth == 0,
+                Some(lt) => self
+                    .orig_outer_label
+                    .as_deref()
+                    .is_some_and(|ol| lt.ident == ol),
+            };
+            if matches_target {
+                let lt = syn::Lifetime {
+                    apostrophe: c.continue_token.span(),
+                    ident: self.iter_label.clone(),
+                };
+                *node = syn::parse_quote!(break #lt);
+                return;
+            }
+        }
+        if let Expr::Break(b) = node
+            && b.label.is_none()
+            && self.depth == 0
+        {
+            // Visit any break value expression first (in case it contains nested loops).
+            visit_mut::visit_expr_break_mut(self, b);
+            b.label = Some(syn::Lifetime {
+                apostrophe: b.break_token.span(),
+                ident: self.outer_lifetime.ident.clone(),
+            });
+            return;
+        }
+        visit_mut::visit_expr_mut(self, node);
+    }
+}

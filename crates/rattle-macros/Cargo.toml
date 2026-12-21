@@ -1,0 +1,26 @@
+[package]
+name = "rattle-macros"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Procedural macros for rattle-contracts (requires, ensures, invariant, spec, opaque, exempt)"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+proc-macro = true
+
+[features]
+default = []
+# Emits nightly `#![feature(contracts)]` `core::contracts` hooks alongside runtime checks.
+core-contracts = []
+
+[dependencies]
+proc-macro2.workspace = true
+quote.workspace = true
+syn.workspace = true

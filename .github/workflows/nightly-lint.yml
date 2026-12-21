@@ -1,0 +1,26 @@
+name: Nightly Lint & core::contracts (Advisory)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1"
+
+jobs:
+  rattle-lint:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-21
+          components: rustc-dev, llvm-tools-preview
+      - name: Check core-contracts feature propagation on nightly
+        run: cargo check -p rattle-contracts --features core-contracts
+      - name: Build isolated rattle-lint wrapper
+        working-directory: crates/rattle-lint
+        run: cargo build --release
+      - name: Run HIR/Ty contract audit on examples
+        run: |
+          RUSTC_WORKSPACE_WRAPPER="$PWD/crates/rattle-lint/target/release/rattle-lint" \
+            cargo check -p example-bank-account -p example-bounded-ring-buffer

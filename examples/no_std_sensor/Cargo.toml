@@ -1,0 +1,12 @@
+[package]
+name = "example-no-std-sensor"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+rattle-contracts = { path = "../../crates/rattle-contracts", default-features = false, features = ["runtime-checks", "audit-only", "custom-handler"] }

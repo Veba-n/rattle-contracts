@@ -1,0 +1,5 @@
+error: `#[invariant]` references `self`, which does not exist on a function without a `self` receiver
+ --> tests/ui/invariant_without_self.rs:3:13
+  |
+3 | #[invariant(self.x > 0)]
+  |             ^^^^

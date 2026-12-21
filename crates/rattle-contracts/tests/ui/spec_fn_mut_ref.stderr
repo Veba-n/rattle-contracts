@@ -1,0 +1,5 @@
+error: `#[spec_fn]` cannot take mutable references (`&mut`)
+ --> tests/ui/spec_fn_mut_ref.rs:4:11
+  |
+4 | fn bad(x: &mut i32) -> i32 {
+  |           ^

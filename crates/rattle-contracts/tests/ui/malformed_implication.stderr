@@ -1,0 +1,5 @@
+error: expected premise expression before `=>`
+ --> tests/ui/malformed_implication.rs:3:13
+  |
+3 | #[requires( => x > 0)]
+  |             ^

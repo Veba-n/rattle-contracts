@@ -1,0 +1,5 @@
+error: `old(...)` is only allowed inside `#[ensures(...)]`
+ --> tests/ui/old_in_requires.rs:3:12
+  |
+3 | #[requires(old(x) > 0)]
+  |            ^^^^^^

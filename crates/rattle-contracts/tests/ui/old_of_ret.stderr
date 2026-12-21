@@ -1,0 +1,5 @@
+error: `old(ret)` is invalid because `ret` does not exist before body execution
+ --> tests/ui/old_of_ret.rs:3:15
+  |
+3 | #[ensures(old(ret) == 1)]
+  |               ^^^

@@ -1,0 +1,5 @@
+error: contract expressions must be synchronous and cannot use `.await`
+ --> tests/ui/impure_contract_await.rs:7:20
+  |
+7 | #[ensures(helper().await)]
+  |                    ^^^^^

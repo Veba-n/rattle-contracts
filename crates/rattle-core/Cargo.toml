@@ -1,0 +1,22 @@
+[package]
+name = "rattle-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "no_std runtime primitives and violation handling for rattle-contracts"
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = []
+std = []
+runtime-checks = []
+runtime-checks-debug = []
+runtime-checks-off = []
+audit-only = []
+custom-handler = []

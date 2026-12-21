@@ -1,0 +1,785 @@
+mod baseline;
+mod codegen;
+mod config;
+mod report;
+mod scanner;
+mod templates;
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+use clap::{Parser, Subcommand, ValueEnum};
+use rattle_ir::{BoundaryFindingKind, ContractManifest, build_boundary_map, diff_manifests};
+
+use crate::baseline::BaselineFile;
+use crate::config::{
+    MAX_JSON_BYTES, MAX_SOURCE_BYTES, RattleConfig, Scope, read_to_string_bounded,
+};
+use crate::report::{OutputFormat, render_diagnostics};
+use crate::scanner::{Diagnostic, Severity, scan_workspace};
+
+#[derive(Parser)]
+#[command(name = "cargo-rattle-contracts", bin_name = "cargo rattle-contracts")]
+#[command(about = "Stable-Rust contract enforcement, ratchet baseline, manifest, and PR diff CLI")]
+#[command(after_help = concat!("Repository: ", env!("CARGO_PKG_REPOSITORY")))]
+struct Cli {
+    /// Handles `cargo rattle-contracts <subcommand>` invocation where cargo injects `rattle-contracts` as `argv[1]`.
+    #[command(subcommand)]
+    cmd: RootCmd,
+}
+
+#[derive(Subcommand)]
+enum RootCmd {
+    /// Invoked automatically when executed via `cargo rattle-contracts`.
+    RattleContracts(InnerArgs),
+    #[command(flatten)]
+    Direct(InnerCmd),
+}
+
+#[derive(Parser)]
+struct InnerArgs {
+    #[command(subcommand)]
+    cmd: InnerCmd,
+}
+
+#[derive(Subcommand)]
+enum InnerCmd {
+    /// Scaffold `rattle.toml`, `AGENTS.md`, and optional GitHub Actions workflow.
+    Init {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        with_ci: bool,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Enforce contract coverage, exemption hygiene, tautology, purity, and opaque rules.
+    Check {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Require contracts or exemptions on all functions (including private).
+        #[arg(long)]
+        strict: bool,
+        /// Ratchet baseline JSON path (existing items warn; new items fail).
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+        /// Restrict check to Rust files changed relative to `<git-ref>` (plus working tree).
+        #[arg(long)]
+        changed_since: Option<String>,
+        #[arg(long, value_enum, default_value = "text")]
+        format: CliFormat,
+        /// Also write deterministic `contracts-manifest.json` to this path.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Fail if a contracted function calls an uncontracted (`missing`) function.
+        #[arg(long)]
+        deny_unchecked_calls: bool,
+        /// Emit warnings for inputs/outputs lacking `requires`/`ensures` constraints.
+        #[arg(long)]
+        warn_io_gaps: bool,
+    },
+    /// Map inputs, outputs, contracts, and caller->callee boundaries across the workspace.
+    Map {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        strict: bool,
+        #[arg(long, value_enum, default_value = "text")]
+        format: MapFormat,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Generate or shrink `rattle-baseline.json` for gradual ratchet adoption.
+    Baseline {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        strict: bool,
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Shrink existing baseline by removing resolved items (refuses growth unless `--allow-growth`).
+        #[arg(long)]
+        update: bool,
+        #[arg(long)]
+        allow_growth: bool,
+    },
+    /// Emit deterministic sorted `contracts-manifest.json`.
+    Manifest {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        strict: bool,
+        #[arg(short, long, default_value = "contracts-manifest.json")]
+        output: PathBuf,
+    },
+    /// Compare two `contracts-manifest.json` snapshots for PR review.
+    Diff {
+        old: PathBuf,
+        new: PathBuf,
+        #[arg(long, value_enum, default_value = "md")]
+        format: DiffFormat,
+        #[arg(long)]
+        fail_on_removed: bool,
+    },
+    /// Generate runnable `proptest` property tests from contracts (Phase 2).
+    Proptest {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        #[arg(long)]
+        crate_name: Option<String>,
+        #[arg(long)]
+        include_private: bool,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Probe local toolchain, optional nightly/Kani/proptest readiness, and config status.
+    Doctor {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    /// Generate `#[cfg(kani)]` proof harnesses & lowered contract comments from contracts (Phase 2).
+    Kani {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        #[arg(long)]
+        crate_name: Option<String>,
+        #[arg(long)]
+        include_private: bool,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliFormat {
+    Text,
+    Json,
+    Github,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum DiffFormat {
+    Md,
+    Json,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum MapFormat {
+    Text,
+    Mermaid,
+    Dot,
+    Json,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let cmd = match cli.cmd {
+        RootCmd::RattleContracts(args) => args.cmd,
+        RootCmd::Direct(cmd) => cmd,
+    };
+    match run(cmd) {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("cargo-rattle-contracts error: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run(cmd: InnerCmd) -> Result<ExitCode, String> {
+    match cmd {
+        InnerCmd::Init {
+            root,
+            with_ci,
+            force,
+        } => cmd_init(&root, with_ci, force),
+        InnerCmd::Check {
+            root,
+            config,
+            strict,
+            baseline,
+            changed_since,
+            format,
+            manifest,
+            deny_unchecked_calls,
+            warn_io_gaps,
+        } => cmd_check(
+            &root,
+            config.as_deref(),
+            strict,
+            baseline.as_deref(),
+            changed_since.as_deref(),
+            match format {
+                CliFormat::Text => OutputFormat::Text,
+                CliFormat::Json => OutputFormat::Json,
+                CliFormat::Github => OutputFormat::Github,
+            },
+            manifest.as_deref(),
+            deny_unchecked_calls,
+            warn_io_gaps,
+        ),
+        InnerCmd::Map {
+            root,
+            config,
+            strict,
+            format,
+            output,
+        } => cmd_map(&root, config.as_deref(), strict, format, output.as_deref()),
+        InnerCmd::Baseline {
+            root,
+            config,
+            strict,
+            output,
+            update,
+            allow_growth,
+        } => cmd_baseline(
+            &root,
+            config.as_deref(),
+            strict,
+            output.as_deref(),
+            update,
+            allow_growth,
+        ),
+        InnerCmd::Manifest {
+            root,
+            config,
+            strict,
+            output,
+        } => cmd_manifest(&root, config.as_deref(), strict, &output),
+        InnerCmd::Diff {
+            old,
+            new,
+            format,
+            fail_on_removed,
+        } => cmd_diff(&old, &new, format, fail_on_removed),
+        InnerCmd::Proptest {
+            root,
+            config,
+            manifest,
+            crate_name,
+            include_private,
+            output,
+        } => cmd_codegen(
+            CodegenTarget::Proptest,
+            &root,
+            config.as_deref(),
+            manifest.as_deref(),
+            crate_name.as_deref(),
+            include_private,
+            output.as_deref(),
+        ),
+        InnerCmd::Kani {
+            root,
+            config,
+            manifest,
+            crate_name,
+            include_private,
+            output,
+        } => cmd_codegen(
+            CodegenTarget::Kani,
+            &root,
+            config.as_deref(),
+            manifest.as_deref(),
+            crate_name.as_deref(),
+            include_private,
+            output.as_deref(),
+        ),
+        InnerCmd::Doctor { root } => cmd_doctor(&root),
+    }
+}
+
+fn write_scaffold(path: &Path, content: &str, force: bool) -> Result<(), String> {
+    if path.exists() && !force {
+        println!("skipped existing {}", path.display());
+        return Ok(());
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+    }
+    std::fs::write(path, content).map_err(|e| format!("failed writing {}: {e}", path.display()))?;
+    println!("wrote {}", path.display());
+    Ok(())
+}
+
+fn cmd_init(root: &Path, with_ci: bool, force: bool) -> Result<ExitCode, String> {
+    write_scaffold(&root.join("rattle.toml"), templates::RATTLE_TOML_TPL, force)?;
+    write_scaffold(&root.join("AGENTS.md"), templates::AGENTS_MD_TPL, force)?;
+    if with_ci {
+        write_scaffold(
+            &root.join(".github/workflows/contracts.yml"),
+            templates::GITHUB_WORKFLOW_TPL,
+            force,
+        )?;
+    }
+    let cfg = RattleConfig::load_or_default(root, None)?;
+    let scan = scan_workspace(root, &cfg, None, None)?;
+    let s = &scan.manifest.summary;
+    println!(
+        "initial dry-run: checked={} contracted={} exempt={} missing={} coverage={:.2}%",
+        s.total_checked, s.contracted, s.exempt, s.missing, s.coverage_pct
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_check(
+    root: &Path,
+    config_path: Option<&Path>,
+    strict: bool,
+    baseline_path: Option<&Path>,
+    changed_since: Option<&str>,
+    format: OutputFormat,
+    manifest_out: Option<&Path>,
+    deny_unchecked_calls: bool,
+    warn_io_gaps: bool,
+) -> Result<ExitCode, String> {
+    let cfg = RattleConfig::load_or_default(root, config_path)?;
+    let scope = if strict { Some(Scope::All) } else { None };
+    let changed = match changed_since {
+        Some(git_ref) => Some(git_changed_rs_files(root, git_ref)?),
+        None => None,
+    };
+
+    let mut scan = scan_workspace(root, &cfg, scope, changed.as_ref())?;
+
+    if deny_unchecked_calls || warn_io_gaps {
+        let map = build_boundary_map(&scan.manifest);
+        for f in map.findings {
+            match f.kind {
+                BoundaryFindingKind::UncontractedCallee if deny_unchecked_calls => {
+                    scan.diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        rule: "unchecked_call_boundary".to_owned(),
+                        item_id: f.item_id,
+                        file: f.file,
+                        line: f.line,
+                        message: f.message,
+                        baseline_eligible: false,
+                    });
+                }
+                BoundaryFindingKind::UnconstrainedInput
+                | BoundaryFindingKind::UnconstrainedOutput
+                    if warn_io_gaps =>
+                {
+                    scan.diagnostics.push(Diagnostic {
+                        severity: Severity::Warning,
+                        rule: f.kind.as_str().to_owned(),
+                        item_id: f.item_id,
+                        file: f.file,
+                        line: f.line,
+                        message: f.message,
+                        baseline_eligible: false,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(b_path) = baseline_path {
+        let base = BaselineFile::load(b_path)?;
+        let keys = base.key_set();
+        for d in &mut scan.diagnostics {
+            if d.baseline_eligible
+                && d.severity == Severity::Error
+                && keys.contains(&(d.item_id.clone(), d.file.clone(), d.rule.clone()))
+            {
+                d.severity = Severity::Warning;
+                d.message.push_str(" (baselined)");
+            }
+        }
+    }
+
+    if let Some(m_path) = manifest_out {
+        write_manifest(&scan.manifest, m_path)?;
+    }
+
+    let rendered = render_diagnostics(&scan.diagnostics, &scan.manifest.summary, format)?;
+    print!("{rendered}");
+
+    let has_errors = scan
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == Severity::Error);
+    if has_errors {
+        Ok(ExitCode::from(1))
+    } else {
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
+fn cmd_baseline(
+    root: &Path,
+    config_path: Option<&Path>,
+    strict: bool,
+    output: Option<&Path>,
+    update: bool,
+    allow_growth: bool,
+) -> Result<ExitCode, String> {
+    let cfg = RattleConfig::load_or_default(root, config_path)?;
+    let scope = if strict { Some(Scope::All) } else { None };
+    let out_path = output
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| root.join(&cfg.ratchet.baseline));
+
+    let scan = scan_workspace(root, &cfg, scope, None)?;
+    let candidate = BaselineFile::from_diagnostics(&scan.diagnostics);
+
+    if update && out_path.exists() {
+        let existing = BaselineFile::load(&out_path)?;
+        let added = existing.new_entries_in(&candidate);
+        let resolved = existing.resolved_entries_in(&candidate);
+        if !added.is_empty() && !allow_growth && !cfg.ratchet.allow_growth {
+            for e in &added {
+                eprintln!(
+                    "baseline growth rejected: {} ({}:{}) [new]",
+                    e.id, e.file, e.rule
+                );
+            }
+            return Err(format!(
+                "refusing to add {} new baseline entries without `--allow-growth`",
+                added.len()
+            ));
+        }
+        candidate.save(&out_path)?;
+        println!(
+            "updated baseline {}: resolved={} added={} remaining={}",
+            out_path.display(),
+            resolved.len(),
+            added.len(),
+            candidate.entries.len()
+        );
+    } else {
+        candidate.save(&out_path)?;
+        println!(
+            "wrote baseline {} with {} entries",
+            out_path.display(),
+            candidate.entries.len()
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_manifest(
+    root: &Path,
+    config_path: Option<&Path>,
+    strict: bool,
+    output: &Path,
+) -> Result<ExitCode, String> {
+    let cfg = RattleConfig::load_or_default(root, config_path)?;
+    let scope = if strict { Some(Scope::All) } else { None };
+    let scan = scan_workspace(root, &cfg, scope, None)?;
+    write_manifest(&scan.manifest, output)?;
+    println!("wrote manifest {}", output.display());
+    Ok(ExitCode::SUCCESS)
+}
+
+fn write_manifest(manifest: &ContractManifest, path: &Path) -> Result<(), String> {
+    let json = manifest
+        .to_json_pretty()
+        .map_err(|e| format!("failed serializing manifest: {e}"))?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+    }
+    std::fs::write(path, format!("{json}\n"))
+        .map_err(|e| format!("failed writing manifest {}: {e}", path.display()))
+}
+
+fn cmd_map(
+    root: &Path,
+    config_path: Option<&Path>,
+    strict: bool,
+    format: MapFormat,
+    output: Option<&Path>,
+) -> Result<ExitCode, String> {
+    let cfg = RattleConfig::load_or_default(root, config_path)?;
+    let scope = if strict { Some(Scope::All) } else { None };
+    let scan = scan_workspace(root, &cfg, scope, None)?;
+    let map = build_boundary_map(&scan.manifest);
+    let rendered = match format {
+        MapFormat::Text => map.to_text(),
+        MapFormat::Mermaid => map.to_mermaid(),
+        MapFormat::Dot => map.to_dot(),
+        MapFormat::Json => format!(
+            "{}\n",
+            map.to_json_pretty()
+                .map_err(|e| format!("failed serializing boundary map: {e}"))?
+        ),
+    };
+    if let Some(path) = output {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+        }
+        std::fs::write(path, &rendered)
+            .map_err(|e| format!("failed writing {}: {e}", path.display()))?;
+        println!("wrote boundary map {}", path.display());
+    } else {
+        print!("{rendered}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Clone, Copy)]
+enum CodegenTarget {
+    Proptest,
+    Kani,
+}
+
+fn cmd_codegen(
+    target: CodegenTarget,
+    root: &Path,
+    config_path: Option<&Path>,
+    manifest_path: Option<&Path>,
+    crate_name: Option<&str>,
+    include_private: bool,
+    output: Option<&Path>,
+) -> Result<ExitCode, String> {
+    let manifest = match manifest_path {
+        Some(mp) => {
+            let raw = read_to_string_bounded(mp, MAX_JSON_BYTES)?;
+            ContractManifest::from_json(&raw)
+                .map_err(|e| format!("invalid manifest JSON {}: {e}", mp.display()))?
+        }
+        None => {
+            let cfg = RattleConfig::load_or_default(root, config_path)?;
+            let scope = if include_private {
+                Some(Scope::All)
+            } else {
+                None
+            };
+            scan_workspace(root, &cfg, scope, None)?.manifest
+        }
+    };
+
+    let resolved_crate = crate_name
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| codegen::detect_crate_name(root));
+
+    let suite = match target {
+        CodegenTarget::Proptest => {
+            codegen::generate_proptest_suite(&manifest, &resolved_crate, include_private)?
+        }
+        CodegenTarget::Kani => {
+            codegen::generate_kani_harnesses(&manifest, &resolved_crate, include_private)?
+        }
+    };
+
+    if let Some(path) = output {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+        }
+        std::fs::write(path, &suite.code)
+            .map_err(|e| format!("failed writing {}: {e}", path.display()))?;
+        println!(
+            "wrote {} (generated={}, skipped={})",
+            path.display(),
+            suite.generated,
+            suite.skipped
+        );
+    } else {
+        print!("{}", suite.code);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_doctor(root: &Path) -> Result<ExitCode, String> {
+    println!(
+        "rattle-contracts doctor (v{}) — {}",
+        env!("CARGO_PKG_VERSION"),
+        env!("CARGO_PKG_REPOSITORY")
+    );
+    let probe = |cmd: &str, args: &[&str]| -> Option<String> {
+        let out = Command::new(cmd).args(args).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+
+    match probe("rustc", &["--version"]) {
+        Some(v) => println!("[ok] rustc: {v}"),
+        None => println!("[missing] rustc not found in PATH"),
+    }
+    match probe("rustup", &["toolchain", "list"]) {
+        Some(list) => {
+            let has_nightly = list.lines().any(|l| l.contains("nightly"));
+            println!(
+                "[{}] nightly toolchain (rattle-lint / core-contracts): {}",
+                if has_nightly { "ok" } else { "optional" },
+                if has_nightly {
+                    "installed"
+                } else {
+                    "not installed (run `rustup toolchain install nightly --component rustc-dev` for Phase 3 nightly features)"
+                }
+            );
+        }
+        None => println!("[optional] rustup not found"),
+    }
+    match probe("cargo-kani", &["--version"]) {
+        Some(v) => println!("[ok] cargo-kani: {v}"),
+        None => println!(
+            "[optional] cargo-kani: not installed (optional for `cargo rattle-contracts kani`)"
+        ),
+    }
+    let cfg_exists = root.join("rattle.toml").exists();
+    println!(
+        "[{}] rattle.toml: {}",
+        if cfg_exists { "ok" } else { "info" },
+        if cfg_exists {
+            "present"
+        } else {
+            "not found (defaults active; run `cargo rattle-contracts init`)"
+        }
+    );
+    let baseline_exists = root.join("rattle-baseline.json").exists();
+    println!(
+        "[info] rattle-baseline.json: {}",
+        if baseline_exists { "present" } else { "none" }
+    );
+    let has_proptest = root
+        .join("Cargo.toml")
+        .exists()
+        .then(|| read_to_string_bounded(&root.join("Cargo.toml"), MAX_SOURCE_BYTES).ok())
+        .flatten()
+        .is_some_and(|raw| raw.contains("proptest"));
+    println!(
+        "[{}] proptest dev-dependency: {}",
+        if has_proptest { "ok" } else { "optional" },
+        if has_proptest {
+            "detected in Cargo.toml"
+        } else {
+            "not detected (run `cargo add --dev proptest` to execute generated suites)"
+        }
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_diff(
+    old_path: &Path,
+    new_path: &Path,
+    format: DiffFormat,
+    fail_on_removed: bool,
+) -> Result<ExitCode, String> {
+    let old_raw = read_to_string_bounded(old_path, MAX_JSON_BYTES)?;
+    let new_raw = read_to_string_bounded(new_path, MAX_JSON_BYTES)?;
+    let old = ContractManifest::from_json(&old_raw)
+        .map_err(|e| format!("invalid manifest JSON {}: {e}", old_path.display()))?;
+    let new = ContractManifest::from_json(&new_raw)
+        .map_err(|e| format!("invalid manifest JSON {}: {e}", new_path.display()))?;
+    let diff = diff_manifests(&old, &new);
+    match format {
+        DiffFormat::Md => print!("{}", diff.to_markdown()),
+        DiffFormat::Json => {
+            let s = diff
+                .to_json_pretty()
+                .map_err(|e| format!("failed serializing diff: {e}"))?;
+            println!("{s}");
+        }
+    }
+    if fail_on_removed && diff.has_removed_contracts {
+        Ok(ExitCode::from(1))
+    } else {
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
+fn validate_git_ref(git_ref: &str) -> Result<(), String> {
+    if git_ref.is_empty() || git_ref.starts_with('-') {
+        return Err(format!(
+            "invalid git ref `{git_ref}`: must be non-empty and must not start with `-`"
+        ));
+    }
+    if git_ref.contains("..") && !git_ref.contains("...") {
+        return Err(format!(
+            "invalid git ref `{git_ref}`: range operator `..` is not allowed"
+        ));
+    }
+    if !git_ref.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '~' | '^' | '@' | '+' | '-')
+    }) {
+        return Err(format!(
+            "invalid git ref `{git_ref}`: contains disallowed characters"
+        ));
+    }
+    Ok(())
+}
+
+fn git_changed_rs_files(root: &Path, git_ref: &str) -> Result<BTreeSet<String>, String> {
+    validate_git_ref(git_ref)?;
+    let mut files = BTreeSet::new();
+    let diff_out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "diff",
+            "--name-only",
+            "--end-of-options",
+            &format!("{git_ref}...HEAD"),
+            "--",
+        ])
+        .output()
+        .map_err(|e| format!("failed running git diff: {e}"))?;
+    if !diff_out.status.success() {
+        return Err(format!(
+            "git diff against `{git_ref}` failed: {}",
+            String::from_utf8_lossy(&diff_out.stderr).trim()
+        ));
+    }
+    for line in String::from_utf8_lossy(&diff_out.stdout).lines() {
+        let p = line.trim().replace('\\', "/");
+        if p.ends_with(".rs") {
+            files.insert(p);
+        }
+    }
+    let status_out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["status", "--porcelain"])
+        .output()
+        .map_err(|e| format!("failed running git status: {e}"))?;
+    if status_out.status.success() {
+        for line in String::from_utf8_lossy(&status_out.stdout).lines() {
+            if line.len() > 3 {
+                let raw_path = line[3..].trim();
+                let dest = raw_path
+                    .rsplit_once(" -> ")
+                    .map_or(raw_path, |(_, dst)| dst)
+                    .trim_matches('"')
+                    .replace('\\', "/");
+                if dest.ends_with(".rs") {
+                    files.insert(dest);
+                }
+            }
+        }
+    }
+    Ok(files)
+}

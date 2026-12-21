@@ -1,0 +1,5 @@
+error: contract expressions cannot contain `unsafe` blocks
+ --> tests/ui/impure_contract_unsafe.rs:3:12
+  |
+3 | #[requires(unsafe { true })]
+  |            ^^^^^^

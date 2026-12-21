@@ -1,0 +1,8 @@
+target/
+examples/*/Cargo.lock
+crates/rattle-lint/Cargo.lock
+.agents/
+AGENTS.md
+*.log
+rattle-manifest.json
+.DS_Store

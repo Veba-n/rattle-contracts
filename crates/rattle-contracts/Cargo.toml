@@ -1,0 +1,32 @@
+[package]
+name = "rattle-contracts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Stable-Rust Design-by-Contract facade inspired by Anthropic's Rattle (no_std compatible)"
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["std", "runtime-checks-debug"]
+std = ["rattle-core/std"]
+runtime-checks = ["rattle-core/runtime-checks"]
+runtime-checks-debug = ["rattle-core/runtime-checks-debug"]
+runtime-checks-off = ["rattle-core/runtime-checks-off"]
+audit-only = ["rattle-core/audit-only"]
+custom-handler = ["rattle-core/custom-handler"]
+# Optional nightly bridge emitting `core::contracts::{requires, ensures}` hooks (#128044).
+core-contracts = ["rattle-macros/core-contracts"]
+
+[dependencies]
+rattle-core.workspace = true
+rattle-macros.workspace = true
+
+[dev-dependencies]
+trybuild.workspace = true
+tokio.workspace = true

@@ -1,0 +1,367 @@
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use serde::{Deserialize, Serialize};
+
+use crate::manifest::{ContractItem, ContractManifest, ContractStatus};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffKind {
+    ContractAdded,
+    ContractRemoved,
+    PreconditionChanged,
+    PostconditionChanged,
+    InvariantChanged,
+    LoopInvariantChanged,
+    SpecRefChanged,
+    ExemptionAdded,
+    ExemptionRemoved,
+    ExemptionReasonChanged,
+    OpaqueBoundaryChanged,
+    ImplOnlyChanged,
+}
+
+impl DiffKind {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ContractAdded => "ContractAdded",
+            Self::ContractRemoved => "ContractRemoved",
+            Self::PreconditionChanged => "PreconditionChanged",
+            Self::PostconditionChanged => "PostconditionChanged",
+            Self::InvariantChanged => "InvariantChanged",
+            Self::LoopInvariantChanged => "LoopInvariantChanged",
+            Self::SpecRefChanged => "SpecRefChanged",
+            Self::ExemptionAdded => "ExemptionAdded",
+            Self::ExemptionRemoved => "ExemptionRemoved",
+            Self::ExemptionReasonChanged => "ExemptionReasonChanged",
+            Self::OpaqueBoundaryChanged => "OpaqueBoundaryChanged",
+            Self::ImplOnlyChanged => "ImplOnlyChanged",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffEntry {
+    pub id: String,
+    pub file: String,
+    pub line: usize,
+    pub kinds: Vec<DiffKind>,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub old_requires: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub new_requires: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub old_ensures: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub new_ensures: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestDiff {
+    pub entries: Vec<DiffEntry>,
+    pub has_removed_contracts: bool,
+}
+
+fn has_contract_clauses(item: &ContractItem) -> bool {
+    item.status == ContractStatus::Contracted
+        || !item.requires.is_empty()
+        || !item.ensures.is_empty()
+        || !item.invariants.is_empty()
+        || !item.loop_invariants.is_empty()
+}
+
+#[must_use]
+pub fn diff_manifests(old: &ContractManifest, new: &ContractManifest) -> ManifestDiff {
+    let old_map: BTreeMap<&str, &ContractItem> =
+        old.items.iter().map(|i| (i.id.as_str(), i)).collect();
+    let new_map: BTreeMap<&str, &ContractItem> =
+        new.items.iter().map(|i| (i.id.as_str(), i)).collect();
+
+    let mut all_ids: Vec<&str> = old_map
+        .keys()
+        .chain(new_map.keys())
+        .copied()
+        .collect::<Vec<_>>();
+    all_ids.sort_unstable();
+    all_ids.dedup();
+
+    let mut entries = Vec::new();
+    let mut has_removed_contracts = false;
+
+    for id in all_ids {
+        match (old_map.get(id), new_map.get(id)) {
+            (None, Some(n)) => {
+                let mut kinds = Vec::new();
+                if has_contract_clauses(n) {
+                    kinds.push(DiffKind::ContractAdded);
+                }
+                if n.exempt.is_some() {
+                    kinds.push(DiffKind::ExemptionAdded);
+                }
+                if n.opaque {
+                    kinds.push(DiffKind::OpaqueBoundaryChanged);
+                }
+                if !kinds.is_empty() {
+                    entries.push(DiffEntry {
+                        id: n.id.clone(),
+                        file: n.file.clone(),
+                        line: n.line,
+                        summary: format!(
+                            "Added item with {}",
+                            kinds
+                                .iter()
+                                .map(|k| k.label())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                        kinds,
+                        old_requires: Vec::new(),
+                        new_requires: n.requires.clone(),
+                        old_ensures: Vec::new(),
+                        new_ensures: n.ensures.clone(),
+                    });
+                }
+            }
+            (Some(o), None) => {
+                let mut kinds = Vec::new();
+                if has_contract_clauses(o) {
+                    kinds.push(DiffKind::ContractRemoved);
+                    has_removed_contracts = true;
+                }
+                if o.opaque {
+                    kinds.push(DiffKind::OpaqueBoundaryChanged);
+                }
+                if o.exempt.is_some() {
+                    kinds.push(DiffKind::ExemptionRemoved);
+                }
+                if !kinds.is_empty() {
+                    entries.push(DiffEntry {
+                        id: o.id.clone(),
+                        file: o.file.clone(),
+                        line: o.line,
+                        summary: format!(
+                            "Removed item ({})",
+                            kinds
+                                .iter()
+                                .map(|k| k.label())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                        kinds,
+                        old_requires: o.requires.clone(),
+                        new_requires: Vec::new(),
+                        old_ensures: o.ensures.clone(),
+                        new_ensures: Vec::new(),
+                    });
+                }
+            }
+            (Some(o), Some(n)) => {
+                let mut kinds = Vec::new();
+                let had_contract = has_contract_clauses(o);
+                let has_contract = has_contract_clauses(n);
+
+                if !had_contract && has_contract {
+                    kinds.push(DiffKind::ContractAdded);
+                } else if had_contract && !has_contract {
+                    kinds.push(DiffKind::ContractRemoved);
+                    has_removed_contracts = true;
+                } else {
+                    if o.requires != n.requires {
+                        kinds.push(DiffKind::PreconditionChanged);
+                    }
+                    if o.ensures != n.ensures {
+                        kinds.push(DiffKind::PostconditionChanged);
+                    }
+                    if o.invariants != n.invariants {
+                        kinds.push(DiffKind::InvariantChanged);
+                    }
+                    if o.loop_invariants != n.loop_invariants {
+                        kinds.push(DiffKind::LoopInvariantChanged);
+                    }
+                    if o.spec_refs != n.spec_refs {
+                        kinds.push(DiffKind::SpecRefChanged);
+                    }
+                }
+
+                match (&o.exempt, &n.exempt) {
+                    (None, Some(_)) => kinds.push(DiffKind::ExemptionAdded),
+                    (Some(_), None) => kinds.push(DiffKind::ExemptionRemoved),
+                    (Some(oe), Some(ne)) if oe != ne => {
+                        kinds.push(DiffKind::ExemptionReasonChanged)
+                    }
+                    _ => {}
+                }
+
+                if o.opaque != n.opaque {
+                    kinds.push(DiffKind::OpaqueBoundaryChanged);
+                }
+
+                if kinds.is_empty() && o.body_hash != n.body_hash {
+                    kinds.push(DiffKind::ImplOnlyChanged);
+                }
+
+                if !kinds.is_empty() {
+                    let labels = kinds
+                        .iter()
+                        .map(|k| k.label())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    entries.push(DiffEntry {
+                        id: n.id.clone(),
+                        file: n.file.clone(),
+                        line: n.line,
+                        summary: labels,
+                        kinds,
+                        old_requires: o.requires.clone(),
+                        new_requires: n.requires.clone(),
+                        old_ensures: o.ensures.clone(),
+                        new_ensures: n.ensures.clone(),
+                    });
+                }
+            }
+            (None, None) => unreachable!(),
+        }
+    }
+
+    ManifestDiff {
+        entries,
+        has_removed_contracts,
+    }
+}
+
+fn escape_md_cell(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '|' => out.push_str("\\|"),
+            '\r' | '\n' => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+impl ManifestDiff {
+    #[must_use]
+    pub fn to_markdown(&self) -> String {
+        if self.entries.is_empty() {
+            return "## Rattle Contract Diff\n\nNo contract or implementation changes detected.\n"
+                .to_owned();
+        }
+        let mut out = String::from(
+            "## Rattle Contract Diff\n\n| Item | Location | Changes |\n| :--- | :--- | :--- |\n",
+        );
+        for entry in &self.entries {
+            let _ = writeln!(
+                out,
+                "| `{}` | `{}:{}` | {} |",
+                escape_md_cell(&entry.id),
+                escape_md_cell(&entry.file),
+                entry.line,
+                escape_md_cell(&entry.summary),
+            );
+        }
+        if self.has_removed_contracts {
+            out.push_str("\n> **Warning:** One or more contracts were removed.\n");
+        }
+        out
+    }
+
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{ExemptionInfo, ItemKind, Visibility};
+
+    fn sample_item(id: &str, req: &[&str], ens: &[&str], hash: &str) -> ContractItem {
+        ContractItem {
+            id: id.to_owned(),
+            kind: ItemKind::Fn,
+            visibility: Visibility::Pub,
+            file: "src/lib.rs".to_owned(),
+            line: 10,
+            signature: format!("pub fn {id}()"),
+            status: if req.is_empty() && ens.is_empty() {
+                ContractStatus::Missing
+            } else {
+                ContractStatus::Contracted
+            },
+            opaque: false,
+            inputs: Vec::new(),
+            output_ty: "()".to_owned(),
+            calls: Vec::new(),
+            unconstrained_inputs: Vec::new(),
+            constrains_output: !ens.is_empty(),
+            exit_points: 1,
+            requires: req.iter().map(|s| (*s).to_owned()).collect(),
+            ensures: ens.iter().map(|s| (*s).to_owned()).collect(),
+            invariants: Vec::new(),
+            loop_invariants: Vec::new(),
+            spec_refs: Vec::new(),
+            exempt: None,
+            body_hash: hash.to_owned(),
+        }
+    }
+
+    #[test]
+    fn distinguishes_impl_only_from_contract_removed() {
+        let old = ContractManifest::new(
+            ".",
+            vec![
+                sample_item("a", &["x > 0"], &["ret > 0"], "111"),
+                sample_item("b", &["y > 0"], &[], "222"),
+            ],
+            0,
+            0,
+        );
+        let mut b_removed = sample_item("b", &[], &[], "222");
+        b_removed.status = ContractStatus::Exempt;
+        b_removed.exempt = Some(ExemptionInfo {
+            reason: "delegated to checked inner helper".to_owned(),
+            owner: None,
+            expires: None,
+        });
+        let new = ContractManifest::new(
+            ".",
+            vec![sample_item("a", &["x > 0"], &["ret > 0"], "999"), b_removed],
+            0,
+            0,
+        );
+        let diff = diff_manifests(&old, &new);
+        assert!(diff.has_removed_contracts);
+        assert_eq!(diff.entries[0].kinds, vec![DiffKind::ImplOnlyChanged]);
+        assert!(diff.entries[1].kinds.contains(&DiffKind::ContractRemoved));
+        assert!(diff.entries[1].kinds.contains(&DiffKind::ExemptionAdded));
+        let md = diff.to_markdown();
+        assert!(md.contains("ContractRemoved"));
+    }
+
+    #[test]
+    fn escapes_markdown_table_pipes_and_newlines() {
+        let diff = ManifestDiff {
+            entries: vec![DiffEntry {
+                id: "a|b\nc".to_owned(),
+                file: "src/x|y.rs".to_owned(),
+                line: 1,
+                kinds: vec![DiffKind::ContractAdded],
+                summary: "added|ok\nline2".to_owned(),
+                old_requires: Vec::new(),
+                new_requires: Vec::new(),
+                old_ensures: Vec::new(),
+                new_ensures: Vec::new(),
+            }],
+            has_removed_contracts: false,
+        };
+        let md = diff.to_markdown();
+        assert!(md.contains("a\\|b c"));
+        assert!(md.contains("src/x\\|y.rs"));
+        assert!(md.contains("added\\|ok line2"));
+    }
+}

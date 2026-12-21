@@ -1,0 +1,5 @@
+error: rattle runtime contracts are unsupported on `const fn`; use `#[exempt(reason = "const fn; runtime check unsupported in const context")]`
+ --> tests/ui/const_fn_contract.rs:4:1
+  |
+4 | const fn bad(x: i32) -> i32 {
+  | ^^^^^

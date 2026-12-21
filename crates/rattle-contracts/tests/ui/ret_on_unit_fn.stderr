@@ -1,0 +1,5 @@
+error: `ret` cannot be used in `#[ensures]` on a unit `()` function
+ --> tests/ui/ret_on_unit_fn.rs:3:11
+  |
+3 | #[ensures(ret == ())]
+  |           ^^^

@@ -1,0 +1,19 @@
+[policy]
+default_scope = "pub"
+require_exempt_reason_min_len = 10
+banned_exempt_reasons = ["todo", "fixme", "trivial", "none", "n/a", "skip", "later", "temp"]
+require_exempt_owner = false
+enforce_exempt_expiry = true
+warn_tautology = true
+deny_tautology = false
+purity_denied_methods = ["push", "pop", "insert", "remove", "clear", "write", "send", "set"]
+purity_denied_macros = ["println", "eprintln", "print", "eprint", "dbg", "todo", "unimplemented"]
+
+[ratchet]
+baseline = "rattle-baseline.json"
+allow_growth = false
+
+[paths]
+# Dogfood examples; internal bootstrap crates cannot depend on rattle-contracts without cycles.
+include = ["examples/**/*.rs"]
+exclude = ["target/**", "**/tests/**", "**/benches/**"]
