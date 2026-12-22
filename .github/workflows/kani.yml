@@ -19,8 +19,10 @@ jobs:
         run: cargo build -p cargo-rattle-contracts
       - name: Run rattle-contracts formal verification bridge
         run: cargo run -p cargo-rattle-contracts -- verify --root examples/bank_account --require-proved --manifest target/bank-account-proved.json --format text
+      - name: Print proof manifest summary
+        run: python3 -c "import json; d=json.load(open('target/bank-account-proved.json')); print('summary:', d['summary']); print([(i['id'], i['proof']['status'], i['proof'].get('harness')) for i in d['items'] if i.get('proof')])"
       - name: Run Kani proofs on examples/bank_account (Mode A inline hooks)
-        run: cargo kani --test rattle_kani --manifest-path examples/bank_account/Cargo.toml --features kani
+        run: cargo kani --tests --manifest-path examples/bank_account/Cargo.toml --features kani
       - uses: actions/upload-artifact@v4
         with:
           name: kani-proof-manifest
