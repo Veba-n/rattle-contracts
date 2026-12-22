@@ -92,6 +92,11 @@ impl VerifierBackend for VerusBackend {
             );
         }
         let combined = format!("{stdout}\n{stderr}");
+        let tail: String = {
+            let flat = combined.split_whitespace().collect::<Vec<_>>().join(" ");
+            let skip = flat.chars().count().saturating_sub(500);
+            flat.chars().skip(skip).collect()
+        };
         match parse_verus_summary(&combined) {
             Some((verified, 0)) if exit_ok && verified > 0 => (ProofStatus::Proved, None),
             Some((_, errors)) if errors > 0 => (
@@ -100,7 +105,9 @@ impl VerifierBackend for VerusBackend {
             ),
             _ => (
                 ProofStatus::Inconclusive,
-                Some("Verus output unparseable or verified == 0 (fail-closed)".to_owned()),
+                Some(format!(
+                    "Verus output unparseable or verified == 0 (fail-closed): {tail}"
+                )),
             ),
         }
     }
@@ -328,7 +335,9 @@ pub fn parse_verus_output(
             item.id.clone(),
             (
                 ProofStatus::Inconclusive,
-                Some("Verus output unparseable or verified == 0 (fail-closed)".to_owned()),
+                Some(format!(
+                    "Verus output unparseable or verified == 0 (fail-closed): {tail}"
+                )),
             ),
         );
     }
