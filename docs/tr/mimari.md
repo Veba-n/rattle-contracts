@@ -1,6 +1,6 @@
 [English Architecture](https://github.com/Veba-n/rattle-contracts/blob/main/docs/architecture.md) · [Türkçe Dokümantasyon Merkezi](https://github.com/Veba-n/rattle-contracts/blob/main/docs/tr/README.md)
 
-# İç Mimari ve Teknik Tasarım (`v0.6.0`)
+# İç Mimari ve Teknik Tasarım (`v0.6.1`)
 
 Bu belge, `rattle-contracts` çalışma alanının 6 crate'li katmanlı mimarisini, proc-macro ve Mod A `#[cfg(kani)]` kod indirgeme (lowering) mekanizmasını, çalışma zamanı ihlal hattını, `rattle-ir` deterministik ara gösterimini (`ProofStatus`, FNV-1a, `diff`, `BoundaryMap`), `proptest`/`kani` kod üretimini, geçişli kanıt önbellekli `verify` boru hattını, güvenlik sınırlarını ve nightly `rattle-lint` HIR/Ty tamamlayıcısını ayrıntılandırır.
 

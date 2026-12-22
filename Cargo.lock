@@ -149,7 +149,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cargo-rattle-contracts"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "clap",
  "globset",
@@ -352,7 +352,7 @@ dependencies = [
 
 [[package]]
 name = "example-bank-account"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "proptest",
  "rattle-contracts",
@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "example-bounded-ring-buffer"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "rattle-contracts",
 ]
@@ -611,7 +611,7 @@ dependencies = [
 
 [[package]]
 name = "rattle-contracts"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "rattle-core",
  "rattle-macros",
@@ -621,7 +621,7 @@ dependencies = [
 
 [[package]]
 name = "rattle-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "defmt",
  "log",
@@ -631,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "rattle-ir"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -639,7 +639,7 @@ dependencies = [
 
 [[package]]
 name = "rattle-macros"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "proc-macro2",
  "quote",

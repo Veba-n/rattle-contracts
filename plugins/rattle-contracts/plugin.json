@@ -1,7 +1,7 @@
 {
   "name": "rattle-contracts",
   "displayName": "Rattle Contracts (Rust DbC)",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Design-by-Contract & formal verification bridge for Rust (libs MSRV 1.71+, CLI 1.88+): scaffold rattle.toml/CI, author pure requires/ensures/invariant/spec/opaque contracts, enforce ratchet baselines, SARIF/opaque boundaries & --require-proved proof gates, inspect IR diffs, and run/generate proptest & Kani proofs.",
   "author": {
     "name": "Veba-n",

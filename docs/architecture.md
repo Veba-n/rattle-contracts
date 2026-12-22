@@ -1,6 +1,6 @@
 # Architecture & Internals
 
-Technical reference for the `rattle-contracts` (`0.6.0`) workspace: crate layering, proc-macro & Mode A `#[cfg(kani)]` lowering, `rattle-ir` canonical data model (`ProofStatus`, FNV-1a, `diff`, `BoundaryMap`), static scanner/codegen/`verify` pipelines with transitive proof caching, security invariants, and the nightly `rattle-lint` HIR/Ty companion.
+Technical reference for the `rattle-contracts` (`0.6.1`) workspace: crate layering, proc-macro & Mode A `#[cfg(kani)]` lowering, `rattle-ir` canonical data model (`ProofStatus`, FNV-1a, `diff`, `BoundaryMap`), static scanner/codegen/`verify` pipelines with transitive proof caching, security invariants, and the nightly `rattle-lint` HIR/Ty companion.
 
 ---
 

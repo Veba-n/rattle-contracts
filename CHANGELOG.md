@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2026-12-22
+
+### Security
+- `rattle.toml` `verifier_bin` / `kani_bin` are refused unless `--trust-config-bins` (or `RATTLE_TRUST_CONFIG_BINS=1`) or an explicit CLI flag is given.
+- Harness / cache / source paths are confined to the workspace root (`..`, symlink escapes rejected); writes are atomic and refuse symlink leaves.
+- `audit_no_proof_escapes` now also parses sources with `syn` (attributes, `cfg_attr`, `macro_rules!`, `include!`), scans the whole crate `src/`, and fails closed on unparseable files.
+- Verifier subprocesses run with a cleared, allow-listed environment and are killed as a process group on timeout.
+
+### Fixed
+- Creusot multi-goal results can no longer be masked as `Proved` by an earlier `valid` goal; ambiguous short names fail closed.
+- Flux no longer reports `Proved` for a silent exit-0; it requires `[package.metadata.flux] enabled = true` and explicit verification output.
+- Verus compile/environment errors are `Inconclusive`, not `Counterexample`; the generated module is verified with `--crate-type=lib` and a canonical path.
+- Kani harness file was written to the wrong directory when `--root` was relative (path confinement bug).
+- Generated `proptest`/`kani` headers no longer embed the crate version (stops CI diffs on every release).
+- Windows: TOML path escaping in tests; release workflow tolerates macOS runner cancellation.
+
+### Changed
+- Proof cache keys use SHA-256 (CLI only) and include `Cargo.lock` and `rustc` version; dependency graph built once (`O(N+E)`); `verify --jobs N` runs Kani harnesses in parallel.
+- Added `examples/formal_core` and pinned Creusot/Flux/Verus workflows. CI evidence: Kani proves `examples/bank_account` (3/3); Verus proves `examples/formal_core` (3/3) and rejects a mutated postcondition. Creusot and Flux remain experimental/advisory.
+
 ## [0.6.0] - 2026-12-22
 
 ### Added
