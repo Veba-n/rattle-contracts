@@ -1,5 +1,50 @@
 #![no_std]
 
+//! `#![no_std]` runtime primitives and violation handling for `rattle-contracts`.
+//!
+//! `rattle-core` has zero mandatory allocations (`default = []`) and provides:
+//! - [`CHECKS_ENABLED`] — compile-time gate controlled by Cargo features
+//!   (`runtime-checks-off` > `runtime-checks` > `runtime-checks-debug` > off).
+//! - [`ClauseKind`] and [`ContractViolation`] — structured metadata for failed clauses.
+//! - [`handle_violation`] — violation dispatch pipeline:
+//!   1. User hook registered via `set_violation_handler` *(requires `custom-handler`)*
+//!   2. Telemetry emission (`tracing`, `log`, `defmt`, when enabled)
+//!   3. Early return when `audit-only` is enabled
+//!   4. Panic with formatted source location and clause expression
+//! - [`Invariant`] and [`implies`] — core trait and boolean implication helper.
+//!
+//! # `no_std` Example
+//!
+//! ```rust
+//! use rattle_core::{implies, ClauseKind, ContractViolation, Invariant};
+//!
+//! struct BoundedCounter {
+//!     count: u8,
+//!     limit: u8,
+//! }
+//!
+//! impl Invariant for BoundedCounter {
+//!     fn check_invariant(&self) -> bool {
+//!         self.count <= self.limit
+//!     }
+//! }
+//!
+//! let counter = BoundedCounter { count: 2, limit: 5 };
+//! assert!(counter.check_invariant());
+//! assert!(implies(counter.count > 0, counter.limit > 0));
+//!
+//! let violation = ContractViolation {
+//!     kind: ClauseKind::Invariant,
+//!     function: "BoundedCounter::check",
+//!     file: file!(),
+//!     line: line!(),
+//!     column: column!(),
+//!     expression: "self.count <= self.limit",
+//!     message: None,
+//! };
+//! assert_eq!(violation.kind.as_str(), "invariant");
+//! ```
+
 #[cfg(feature = "std")]
 extern crate std;
 
@@ -43,6 +88,16 @@ pub enum ClauseKind {
 }
 
 impl ClauseKind {
+    /// Returns the canonical lowercase snake_case label for this clause kind.
+    ///
+    /// ```rust
+    /// use rattle_core::ClauseKind;
+    ///
+    /// assert_eq!(ClauseKind::Requires.as_str(), "requires");
+    /// assert_eq!(ClauseKind::Ensures.as_str(), "ensures");
+    /// assert_eq!(ClauseKind::Invariant.as_str(), "invariant");
+    /// assert_eq!(ClauseKind::LoopInvariant.as_str(), "loop_invariant");
+    /// ```
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -55,6 +110,24 @@ impl ClauseKind {
 }
 
 /// Structured runtime contract violation report.
+///
+/// ```rust
+/// use rattle_core::{ClauseKind, ContractViolation};
+///
+/// let violation = ContractViolation {
+///     kind: ClauseKind::Requires,
+///     function: "withdraw",
+///     file: "src/lib.rs",
+///     line: 42,
+///     column: 5,
+///     expression: "amount > 0",
+///     message: Some("amount must be positive"),
+/// };
+///
+/// assert_eq!(violation.kind.as_str(), "requires");
+/// assert_eq!(violation.expression, "amount > 0");
+/// assert_eq!(violation.message, Some("amount must be positive"));
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContractViolation<'a> {
     pub kind: ClauseKind,
@@ -183,12 +256,36 @@ pub fn handle_violation(violation: ContractViolation<'_>) {
 }
 
 /// Trait implemented automatically by `#[invariant(...)]` on structs and enums.
+///
+/// ```rust
+/// use rattle_core::Invariant;
+///
+/// struct NonZeroU32(u32);
+///
+/// impl Invariant for NonZeroU32 {
+///     fn check_invariant(&self) -> bool {
+///         self.0 != 0
+///     }
+/// }
+///
+/// assert!(NonZeroU32(7).check_invariant());
+/// assert!(!NonZeroU32(0).check_invariant());
+/// ```
 pub trait Invariant {
     fn check_invariant(&self) -> bool;
 }
 
 /// Material implication (`premise => conclusion`), helper for manual expressions.
 /// Note: macro-emitted `a => b` lowers directly to `!(a) || (b)` for short-circuiting.
+///
+/// ```rust
+/// use rattle_core::implies;
+///
+/// assert!(implies(false, false));
+/// assert!(implies(false, true));
+/// assert!(!implies(true, false));
+/// assert!(implies(true, true));
+/// ```
 #[inline(always)]
 #[must_use]
 pub const fn implies(premise: bool, conclusion: bool) -> bool {

@@ -631,7 +631,7 @@ fn cmd_codegen(
         arbitrary,
         type_bindings: parse_type_bindings(type_binding)?,
     };
-    let manifest = match manifest_path {
+    let mut manifest = match manifest_path {
         Some(mp) => {
             let raw = read_to_string_bounded(mp, MAX_JSON_BYTES)?;
             ContractManifest::from_json(&raw)
@@ -647,6 +647,9 @@ fn cmd_codegen(
             scan_workspace(root, &cfg, scope, None)?.manifest
         }
     };
+    if manifest.workspace_root == "." {
+        manifest.workspace_root = root.to_string_lossy().into_owned();
+    }
 
     let resolved_crate = crate_name
         .map(ToOwned::to_owned)
