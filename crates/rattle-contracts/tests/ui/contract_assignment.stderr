@@ -1,0 +1,5 @@
+error: contract expressions must be pure and cannot contain assignment `=`
+ --> tests/ui/contract_assignment.rs:3:14
+  |
+3 | #[requires(x = 1)]
+  |              ^

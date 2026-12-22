@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -59,6 +60,7 @@ pub fn scan_workspace(
     let mut trait_contracts: TraitContractMap = std::collections::BTreeMap::new();
     let mut trait_impls: Vec<TraitImplRecord> = Vec::new();
 
+    let canon_root = std::fs::canonicalize(root).ok();
     let mut files = Vec::new();
     for entry in WalkBuilder::new(root).standard_filters(true).build() {
         let entry = entry.map_err(|e| format!("walk error: {e}"))?;
@@ -69,7 +71,7 @@ pub fn scan_workspace(
         if path.extension().and_then(|s| s.to_str()) != Some("rs") {
             continue;
         }
-        let rel = normalize_rel_path(path.strip_prefix(root).unwrap_or(path));
+        let rel = strip_root_prefix(path, root, canon_root.as_deref());
         if !include_set.is_match(&rel) || exclude_set.is_match(&rel) {
             continue;
         }
@@ -94,7 +96,7 @@ pub fn scan_workspace(
 
     for (rel, file) in parsed_files {
         let ctx = mod_contexts.get(&rel).copied().unwrap_or_default();
-        let mod_stem = rel.trim_end_matches(".rs").replace(['/', '\\'], "::");
+        let mod_stem = mod_stem_from_rel(&rel);
         let mut visitor = FileScanner {
             file: rel,
             config,
@@ -281,81 +283,8 @@ impl FileScanner<'_> {
     }
 
     fn collect_single_attr(&mut self, attr: &Attribute, out: &mut ParsedAttrs) {
-        let name = attr_name(attr);
         let line = span_line(attr.span());
-        match name.as_deref() {
-            Some("requires") => {
-                if let Ok(list) = attr.meta.require_list() {
-                    let expr = extract_clause_expr(&list.tokens);
-                    out.requires.push(normalize_ws(&expr.to_string()));
-                    out.raw_clauses.push(("requires".to_owned(), expr, line));
-                }
-            }
-            Some("ensures") => {
-                if let Ok(list) = attr.meta.require_list() {
-                    let expr = extract_clause_expr(&list.tokens);
-                    out.ensures.push(normalize_ws(&expr.to_string()));
-                    out.raw_clauses.push(("ensures".to_owned(), expr, line));
-                }
-            }
-            Some("invariant") => {
-                if let Ok(list) = attr.meta.require_list() {
-                    let expr = extract_clause_expr(&list.tokens);
-                    out.invariants.push(normalize_ws(&expr.to_string()));
-                    out.raw_clauses.push(("invariant".to_owned(), expr, line));
-                }
-            }
-            Some("contract") => {
-                if let Ok(list) = attr.meta.require_list() {
-                    parse_contract_list(&list.tokens, line, out);
-                }
-            }
-            Some("exempt") => {
-                if let Ok(list) = attr.meta.require_list() {
-                    out.exempt = parse_exempt_info(&list.tokens);
-                }
-            }
-            Some("opaque") => out.is_opaque = true,
-            Some("spec") => out.is_spec = true,
-            Some("spec_fn") => out.is_spec_fn = true,
-            Some("cfg_attr") => {
-                if let Ok(list) = attr.meta.require_list() {
-                    parse_cfg_attr_inner(&list.tokens, line, out);
-                }
-            }
-            _ => {
-                let attr_path = attr_path_str(attr);
-                if self.matches_external_contract_attr(&attr_path) {
-                    let clause_text = extract_external_clause_text(attr, &attr_path);
-                    let last_seg = attr_path
-                        .rsplit("::")
-                        .next()
-                        .unwrap_or(&attr_path)
-                        .to_ascii_lowercase();
-                    if last_seg.contains("req") || last_seg.contains("pre") {
-                        out.requires.push(clause_text);
-                    } else if last_seg.contains("inv") {
-                        out.invariants.push(clause_text);
-                    } else {
-                        out.ensures.push(clause_text);
-                    }
-                }
-            }
-        }
-    }
-
-    fn matches_external_contract_attr(&self, attr_path: &str) -> bool {
-        let norm_attr = attr_path.trim_start_matches("::");
-        self.config
-            .policy
-            .external_contract_attrs
-            .iter()
-            .any(|pat| {
-                let norm_pat: String = pat.chars().filter(|c| !c.is_whitespace()).collect();
-                let norm_pat = norm_pat.trim_start_matches("::");
-                !norm_pat.is_empty()
-                    && (norm_attr == norm_pat || norm_attr.ends_with(&format!("::{norm_pat}")))
-            })
+        collect_meta(&attr.meta, line, out, Some(self.config), 0);
     }
 
     fn audit_exempt(&mut self, id: &str, line: usize, ex: &ExemptionInfo) {
@@ -677,6 +606,9 @@ impl FileScanner<'_> {
 
 impl<'ast> Visit<'ast> for FileScanner<'_> {
     fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+        if has_cfg_test(&node.attrs) {
+            return;
+        }
         let parsed = self.parse_attrs(&node.attrs);
         let prev_spec = self.in_spec_mod;
         if parsed.is_spec {
@@ -1017,7 +949,11 @@ impl<'ast> Visit<'ast> for PurityChecker<'_> {
 }
 
 fn attr_name(attr: &Attribute) -> Option<String> {
-    let segs = &attr.path().segments;
+    meta_path_name(attr.path())
+}
+
+fn meta_path_name(path: &syn::Path) -> Option<String> {
+    let segs = &path.segments;
     match segs.len() {
         1 => Some(segs[0].ident.to_string()),
         2 if matches!(
@@ -1031,6 +967,170 @@ fn attr_name(attr: &Attribute) -> Option<String> {
             Some(segs[2].ident.to_string())
         }
         _ => None,
+    }
+}
+
+fn matches_external_contract_attr(config: &RattleConfig, attr_path: &str) -> bool {
+    let norm_attr = attr_path.trim_start_matches("::");
+    config.policy.external_contract_attrs.iter().any(|pat| {
+        let norm_pat: String = pat.chars().filter(|c| !c.is_whitespace()).collect();
+        let norm_pat = norm_pat.trim_start_matches("::");
+        !norm_pat.is_empty()
+            && (norm_attr == norm_pat || norm_attr.ends_with(&format!("::{norm_pat}")))
+    })
+}
+
+fn collect_meta(
+    meta: &syn::Meta,
+    line: usize,
+    out: &mut ParsedAttrs,
+    config: Option<&RattleConfig>,
+    cfg_depth: usize,
+) {
+    match meta_path_name(meta.path()).as_deref() {
+        Some("requires") => {
+            if let Ok(list) = meta.require_list() {
+                let expr = extract_clause_expr(&list.tokens);
+                out.requires.push(normalize_ws(&expr.to_string()));
+                out.raw_clauses.push(("requires".to_owned(), expr, line));
+            }
+        }
+        Some("ensures") => {
+            if let Ok(list) = meta.require_list() {
+                let expr = extract_clause_expr(&list.tokens);
+                out.ensures.push(normalize_ws(&expr.to_string()));
+                out.raw_clauses.push(("ensures".to_owned(), expr, line));
+            }
+        }
+        Some("ok_ensures") => {
+            if let Ok(list) = meta.require_list() {
+                let expr = extract_clause_expr(&list.tokens);
+                out.ensures.push(format!(
+                    "ret.is_ok() => ({})",
+                    normalize_ws(&expr.to_string())
+                ));
+                out.raw_clauses.push(("ensures".to_owned(), expr, line));
+            }
+        }
+        Some("err_ensures") => {
+            if let Ok(list) = meta.require_list() {
+                let expr = extract_clause_expr(&list.tokens);
+                out.ensures.push(format!(
+                    "ret.is_err() => ({})",
+                    normalize_ws(&expr.to_string())
+                ));
+                out.raw_clauses.push(("ensures".to_owned(), expr, line));
+            }
+        }
+        Some("some_ensures") => {
+            if let Ok(list) = meta.require_list() {
+                let expr = extract_clause_expr(&list.tokens);
+                out.ensures.push(format!(
+                    "ret.is_some() => ({})",
+                    normalize_ws(&expr.to_string())
+                ));
+                out.raw_clauses.push(("ensures".to_owned(), expr, line));
+            }
+        }
+        Some("none_ensures") => {
+            if let Ok(list) = meta.require_list() {
+                let expr = extract_clause_expr(&list.tokens);
+                out.ensures.push(format!(
+                    "ret.is_none() => ({})",
+                    normalize_ws(&expr.to_string())
+                ));
+                out.raw_clauses.push(("ensures".to_owned(), expr, line));
+            }
+        }
+        Some("invariant") => {
+            if let Ok(list) = meta.require_list() {
+                let expr = extract_clause_expr(&list.tokens);
+                out.invariants.push(normalize_ws(&expr.to_string()));
+                out.raw_clauses.push(("invariant".to_owned(), expr, line));
+            }
+        }
+        Some("contract") => {
+            if let Ok(list) = meta.require_list() {
+                parse_contract_list(&list.tokens, line, out);
+            }
+        }
+        Some("exempt") => {
+            if let Ok(list) = meta.require_list() {
+                out.exempt = parse_exempt_info(&list.tokens);
+            }
+        }
+        Some("opaque") => out.is_opaque = true,
+        Some("spec") => out.is_spec = true,
+        Some("spec_fn") => out.is_spec_fn = true,
+        Some("cfg_attr") => {
+            if cfg_depth < 8
+                && let Ok(list) = meta.require_list()
+            {
+                parse_cfg_attr_inner(&list.tokens, line, out, config, cfg_depth + 1);
+            }
+        }
+        _ => {
+            if let Some(cfg) = config {
+                let attr_path = path_to_str(meta.path());
+                if matches_external_contract_attr(cfg, &attr_path)
+                    && let Some(expr) = extract_external_clause_tokens(meta)
+                {
+                    let last_seg = attr_path
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(&attr_path)
+                        .to_ascii_lowercase();
+                    match last_seg.as_str() {
+                        "requires" | "pre" | "debug_requires" | "test_requires" => {
+                            out.requires.push(normalize_ws(&expr.to_string()));
+                            out.raw_clauses.push(("requires".to_owned(), expr, line));
+                        }
+                        "ensures" | "post" | "debug_ensures" | "test_ensures" => {
+                            let expr = strip_ensures_closure_prefix(expr);
+                            out.ensures.push(normalize_ws(&expr.to_string()));
+                            out.raw_clauses.push(("ensures".to_owned(), expr, line));
+                        }
+                        "ok_ensures" => {
+                            let expr = strip_ensures_closure_prefix(expr);
+                            out.ensures.push(format!(
+                                "ret.is_ok() => ({})",
+                                normalize_ws(&expr.to_string())
+                            ));
+                            out.raw_clauses.push(("ensures".to_owned(), expr, line));
+                        }
+                        "err_ensures" => {
+                            let expr = strip_ensures_closure_prefix(expr);
+                            out.ensures.push(format!(
+                                "ret.is_err() => ({})",
+                                normalize_ws(&expr.to_string())
+                            ));
+                            out.raw_clauses.push(("ensures".to_owned(), expr, line));
+                        }
+                        "some_ensures" => {
+                            let expr = strip_ensures_closure_prefix(expr);
+                            out.ensures.push(format!(
+                                "ret.is_some() => ({})",
+                                normalize_ws(&expr.to_string())
+                            ));
+                            out.raw_clauses.push(("ensures".to_owned(), expr, line));
+                        }
+                        "none_ensures" => {
+                            let expr = strip_ensures_closure_prefix(expr);
+                            out.ensures.push(format!(
+                                "ret.is_none() => ({})",
+                                normalize_ws(&expr.to_string())
+                            ));
+                            out.raw_clauses.push(("ensures".to_owned(), expr, line));
+                        }
+                        "invariant" | "debug_invariant" | "test_invariant" => {
+                            out.invariants.push(normalize_ws(&expr.to_string()));
+                            out.raw_clauses.push(("invariant".to_owned(), expr, line));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1101,11 +1201,16 @@ fn parse_contract_list(tokens: &TokenStream, line: usize, out: &mut ParsedAttrs)
     }
 }
 
-fn parse_cfg_attr_inner(tokens: &TokenStream, line: usize, out: &mut ParsedAttrs) {
-    let tts: Vec<proc_macro2::TokenTree> = tokens.clone().into_iter().collect();
+fn parse_cfg_attr_inner(
+    tokens: &TokenStream,
+    line: usize,
+    out: &mut ParsedAttrs,
+    config: Option<&RattleConfig>,
+    cfg_depth: usize,
+) {
     let mut after_comma = false;
-    let mut inner = Vec::new();
-    for tt in tts {
+    let mut inner_tts = Vec::new();
+    for tt in tokens.clone() {
         if !after_comma {
             if let proc_macro2::TokenTree::Punct(ref p) = tt
                 && p.as_char() == ','
@@ -1113,70 +1218,18 @@ fn parse_cfg_attr_inner(tokens: &TokenStream, line: usize, out: &mut ParsedAttrs
                 after_comma = true;
             }
         } else {
-            inner.push(tt);
+            inner_tts.push(tt);
         }
     }
-    let mut i = 0;
-    while i < inner.len() {
-        if let proc_macro2::TokenTree::Ident(id) = &inner[i] {
-            let name = id.to_string();
-            if let Some(proc_macro2::TokenTree::Group(g)) = inner.get(i + 1)
-                && g.delimiter() == proc_macro2::Delimiter::Parenthesis
-            {
-                let expr = extract_clause_expr(&g.stream());
-                match name.as_str() {
-                    "requires" => {
-                        out.requires.push(normalize_ws(&expr.to_string()));
-                        out.raw_clauses.push(("requires".to_owned(), expr, line));
-                    }
-                    "ensures" => {
-                        out.ensures.push(normalize_ws(&expr.to_string()));
-                        out.raw_clauses.push(("ensures".to_owned(), expr, line));
-                    }
-                    "ok_ensures" => {
-                        out.ensures.push(format!(
-                            "ret.is_ok() => ({})",
-                            normalize_ws(&expr.to_string())
-                        ));
-                        out.raw_clauses.push(("ensures".to_owned(), expr, line));
-                    }
-                    "err_ensures" => {
-                        out.ensures.push(format!(
-                            "ret.is_err() => ({})",
-                            normalize_ws(&expr.to_string())
-                        ));
-                        out.raw_clauses.push(("ensures".to_owned(), expr, line));
-                    }
-                    "some_ensures" => {
-                        out.ensures.push(format!(
-                            "ret.is_some() => ({})",
-                            normalize_ws(&expr.to_string())
-                        ));
-                        out.raw_clauses.push(("ensures".to_owned(), expr, line));
-                    }
-                    "none_ensures" => {
-                        out.ensures.push(format!(
-                            "ret.is_none() => ({})",
-                            normalize_ws(&expr.to_string())
-                        ));
-                        out.raw_clauses.push(("ensures".to_owned(), expr, line));
-                    }
-                    "invariant" => {
-                        out.invariants.push(normalize_ws(&expr.to_string()));
-                        out.raw_clauses.push(("invariant".to_owned(), expr, line));
-                    }
-                    "contract" => parse_contract_list(&g.stream(), line, out),
-                    "exempt" => out.exempt = parse_exempt_info(&g.stream()),
-                    "opaque" => out.is_opaque = true,
-                    "spec" => out.is_spec = true,
-                    "spec_fn" => out.is_spec_fn = true,
-                    _ => {}
-                }
-                i += 2;
-                continue;
-            }
+    let inner: TokenStream = inner_tts.into_iter().collect();
+    if inner.is_empty() {
+        return;
+    }
+    let parser = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
+    if let Ok(metas) = syn::parse::Parser::parse2(parser, inner) {
+        for meta in metas {
+            collect_meta(&meta, line, out, config, cfg_depth);
         }
-        i += 1;
     }
 }
 
@@ -1429,6 +1482,60 @@ struct ModContext {
     is_opaque: bool,
 }
 
+fn strip_windows_verbatim(s: &str) -> Cow<'_, str> {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        Cow::Owned(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        Cow::Borrowed(rest)
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+fn strip_root_prefix(path: &Path, root: &Path, canon_root: Option<&Path>) -> String {
+    if let Ok(rel) = path.strip_prefix(root) {
+        return normalize_rel_path(rel);
+    }
+    if let Some(cr) = canon_root
+        && let Ok(rel) = path.strip_prefix(cr)
+    {
+        return normalize_rel_path(rel);
+    }
+    let p_str = path.to_string_lossy();
+    let p_clean = strip_windows_verbatim(&p_str);
+    let r_str = root.to_string_lossy();
+    let r_clean = strip_windows_verbatim(&r_str);
+    if let Ok(rel) = Path::new(p_clean.as_ref()).strip_prefix(Path::new(r_clean.as_ref())) {
+        return normalize_rel_path(rel);
+    }
+    if let Some(cr) = canon_root {
+        let cr_str = cr.to_string_lossy();
+        let cr_clean = strip_windows_verbatim(&cr_str);
+        if let Ok(rel) = Path::new(p_clean.as_ref()).strip_prefix(Path::new(cr_clean.as_ref())) {
+            return normalize_rel_path(rel);
+        }
+        if let Ok(cp) = std::fs::canonicalize(path)
+            && let Ok(rel) = cp.strip_prefix(cr)
+        {
+            return normalize_rel_path(rel);
+        }
+    }
+    let p_slash = p_clean.replace('\\', "/");
+    let r_slash = r_clean.replace('\\', "/");
+    let r_trimmed = r_slash.trim_end_matches('/');
+    if let Some(rest) = p_slash.strip_prefix(r_trimmed)
+        && let Some(rel) = rest.strip_prefix('/')
+    {
+        return normalize_rel_path(Path::new(rel));
+    }
+    normalize_rel_path(path)
+}
+
+fn mod_stem_from_rel(rel: &str) -> String {
+    let stem = rel.trim_end_matches(".rs").replace(['/', '\\'], "::");
+    stem.strip_suffix("::mod").unwrap_or(&stem).to_owned()
+}
+
 fn normalize_rel_path(path: &Path) -> String {
     let mut parts: Vec<String> = Vec::new();
     for comp in path.components() {
@@ -1438,7 +1545,16 @@ fn normalize_rel_path(path: &Path) -> String {
                 parts.pop();
             }
             Component::Normal(s) => {
-                parts.push(s.to_string_lossy().into_owned());
+                let s = s.to_string_lossy();
+                for seg in s.split(['/', '\\']) {
+                    match seg {
+                        "" | "." => {}
+                        ".." => {
+                            parts.pop();
+                        }
+                        other => parts.push(other.to_owned()),
+                    }
+                }
             }
         }
     }
@@ -1471,6 +1587,24 @@ fn extract_path_attr(attrs: &[Attribute]) -> Option<String> {
     None
 }
 
+fn has_cfg_test(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if !attr.path().is_ident("cfg") {
+            return false;
+        }
+        if let Ok(list) = attr.meta.require_list() {
+            let mut it = list.tokens.clone().into_iter();
+            if let Some(proc_macro2::TokenTree::Ident(id)) = it.next()
+                && id == "test"
+                && it.next().is_none()
+            {
+                return true;
+            }
+        }
+        false
+    })
+}
+
 fn extract_mod_markers(attrs: &[Attribute]) -> (bool, bool) {
     let mut is_opaque = false;
     let mut is_spec = false;
@@ -1491,7 +1625,7 @@ fn extract_mod_markers(attrs: &[Attribute]) -> (bool, bool) {
                         is_spec_fn: false,
                         raw_clauses: Vec::new(),
                     };
-                    parse_cfg_attr_inner(&list.tokens, 0, &mut dummy);
+                    parse_cfg_attr_inner(&list.tokens, 0, &mut dummy, None, 0);
                     is_opaque |= dummy.is_opaque;
                     is_spec |= dummy.is_spec;
                 }
@@ -1512,6 +1646,9 @@ fn collect_mod_edges_from_items(
         let syn::Item::Mod(m) = item else {
             continue;
         };
+        if has_cfg_test(&m.attrs) {
+            continue;
+        }
         let (mod_opaque, mod_spec) = extract_mod_markers(&m.attrs);
         let next_ctx = ModContext {
             in_spec: cur_ctx.in_spec || mod_spec,
@@ -1577,28 +1714,44 @@ fn propagate_out_of_line_mod_contexts(
     contexts
 }
 
-fn attr_path_str(attr: &Attribute) -> String {
-    attr.path()
-        .segments
+fn path_to_str(path: &syn::Path) -> String {
+    path.segments
         .iter()
         .map(|s| s.ident.to_string())
         .collect::<Vec<_>>()
         .join("::")
 }
 
-fn extract_external_clause_text(attr: &Attribute, norm_attr: &str) -> String {
-    match &attr.meta {
+fn extract_external_clause_tokens(meta: &syn::Meta) -> Option<TokenStream> {
+    match meta {
         syn::Meta::List(list) => {
-            let s = normalize_ws(&list.tokens.to_string());
-            if s.is_empty() {
-                norm_attr.to_owned()
-            } else {
-                s
-            }
+            let expr = extract_clause_expr(&list.tokens);
+            if expr.is_empty() { None } else { Some(expr) }
         }
-        syn::Meta::NameValue(nv) => normalize_ws(&nv.value.to_token_stream().to_string()),
-        syn::Meta::Path(_) => norm_attr.to_owned(),
+        syn::Meta::NameValue(nv) => Some(nv.value.to_token_stream()),
+        syn::Meta::Path(_) => None,
     }
+}
+
+fn strip_ensures_closure_prefix(tokens: TokenStream) -> TokenStream {
+    if let Ok(Expr::Closure(c)) = syn::parse2::<Expr>(tokens.clone())
+        && c.inputs.len() == 1
+    {
+        let param_ident = match &c.inputs[0] {
+            syn::Pat::Ident(pi) => Some(&pi.ident),
+            syn::Pat::Type(pt) => match &*pt.pat {
+                syn::Pat::Ident(pi) => Some(&pi.ident),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(id) = param_ident
+            && (id == "ret" || id == "result")
+        {
+            return c.body.to_token_stream();
+        }
+    }
+    tokens
 }
 
 fn extract_type_param_names(generics: &syn::Generics) -> Vec<String> {
@@ -1742,6 +1895,245 @@ pub fn hidden_entry(n: u32) -> u32 { n }
                 .iter()
                 .any(|d| d.item_id == spec_helper.id && d.rule == "missing_contract"),
             "#[spec] out-of-line module should not require contracts"
+        );
+    }
+
+    #[test]
+    fn mod_stem_and_cfg_test_skipping_work() {
+        assert_eq!(mod_stem_from_rel("src/foo/mod.rs"), "src::foo");
+        assert_eq!(mod_stem_from_rel("src/mod.rs"), "src");
+        assert_eq!(mod_stem_from_rel("src/lib.rs"), "src::lib");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src/foo")).expect("mkdir");
+        std::fs::write(
+            root.join("src/foo/mod.rs"),
+            r#"
+#[requires(x > 0)]
+pub fn widget(x: u32) -> u32 { x }
+
+#[cfg(test)]
+mod tests {
+    pub fn uncontracted_test_helper() {}
+}
+
+#[cfg(not(test))]
+pub mod prod_sub {
+    pub fn missing_prod_fn() {}
+}
+"#,
+        )
+        .expect("write mod.rs");
+
+        let cfg = RattleConfig::default();
+        let scan = scan_workspace(root, &cfg, None, None).expect("scan");
+
+        let widget = scan
+            .manifest
+            .items
+            .iter()
+            .find(|i| i.id == "src::foo::widget")
+            .expect("expected src::foo::widget without ::mod");
+        assert_eq!(widget.status, rattle_ir::ContractStatus::Contracted);
+
+        assert!(
+            !scan
+                .manifest
+                .items
+                .iter()
+                .any(|i| i.id.contains("uncontracted_test_helper")),
+            "#[cfg(test)] mod should be skipped"
+        );
+        assert!(
+            !scan
+                .diagnostics
+                .iter()
+                .any(|d| d.item_id.contains("uncontracted_test_helper")),
+            "#[cfg(test)] mod should not emit diagnostics"
+        );
+        assert!(
+            scan.diagnostics
+                .iter()
+                .any(|d| d.item_id == "src::foo::prod_sub::missing_prod_fn"
+                    && d.rule == "missing_contract"),
+            "#[cfg(not(test))] mod must still be audited: {:?}",
+            scan.diagnostics
+        );
+    }
+
+    #[test]
+    fn external_attrs_msg_stripping_closures_io_gaps_and_cfg_attr_variants() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).expect("mkdir");
+        std::fs::write(
+            root.join("src/lib.rs"),
+            r#"
+#[contracts::contract_trait]
+pub trait IgnoredTraitMarker {
+    #[contracts::requires(x > 0, "x must be positive")]
+    #[contracts::ensures(ret >= x, "monotonic")]
+    fn step(&self, x: u32) -> u32;
+}
+
+#[contracts::requires(x > 0, "must be positive")]
+#[core::contracts::ensures(|ret| ret > x)]
+pub fn ext_with_msg_and_closure(x: u32) -> u32 {
+    x + 1
+}
+
+#[contracts::invariant(self.count > 0, "non-zero count")]
+pub struct Counter {
+    count: u32,
+}
+
+#[cfg_attr(kani, kani::requires(a > 0))]
+#[cfg_attr(feature = "x", rattle_contracts::ensures(ret >= a))]
+pub fn cfg_qualified(a: u32) -> u32 {
+    a
+}
+
+#[cfg_attr(feature = "x", opaque)]
+pub mod secret_cfg {
+    pub struct Inner {
+        pub raw_token: u64,
+    }
+}
+
+#[cfg_attr(feature = "x", spec_fn)]
+pub fn helper_spec_fn(x: u32) -> u32 {
+    x
+}
+
+#[cfg_attr(feature = "x", spec)]
+pub mod helper_spec_mod {
+    pub fn helper_uncontracted() {}
+}
+"#,
+        )
+        .expect("write lib.rs");
+
+        let mut cfg = RattleConfig::default();
+        cfg.policy.external_contract_attrs = vec![
+            "contracts::requires".to_owned(),
+            "contracts::ensures".to_owned(),
+            "contracts::invariant".to_owned(),
+            "contracts::contract_trait".to_owned(),
+            "kani::requires".to_owned(),
+            "core::contracts::ensures".to_owned(),
+        ];
+
+        let scan = scan_workspace(root, &cfg, None, None).expect("scan");
+
+        let trait_step = scan
+            .manifest
+            .items
+            .iter()
+            .find(|i| i.id.ends_with("::step"))
+            .expect("step");
+        assert_eq!(trait_step.requires, vec!["x > 0"]);
+        assert_eq!(trait_step.ensures, vec!["ret >= x"]);
+
+        let ext = scan
+            .manifest
+            .items
+            .iter()
+            .find(|i| i.id.ends_with("::ext_with_msg_and_closure"))
+            .expect("ext_with_msg_and_closure");
+        assert_eq!(ext.requires, vec!["x > 0"]);
+        assert_eq!(ext.ensures, vec!["ret > x"]);
+        assert!(
+            ext.unconstrained_inputs.is_empty(),
+            "external clauses must populate raw_clauses so --warn-io-gaps does not falsely fire: {:?}",
+            ext.unconstrained_inputs
+        );
+        assert!(ext.constrains_output);
+
+        let counter = scan
+            .manifest
+            .items
+            .iter()
+            .find(|i| i.id.ends_with("::Counter"))
+            .expect("Counter");
+        assert_eq!(counter.invariants, vec!["self . count > 0"]);
+        assert_eq!(counter.status, rattle_ir::ContractStatus::Contracted);
+
+        let cfg_fn = scan
+            .manifest
+            .items
+            .iter()
+            .find(|i| i.id.ends_with("::cfg_qualified"))
+            .expect("cfg_qualified");
+        assert_eq!(cfg_fn.requires, vec!["a > 0"]);
+        assert_eq!(cfg_fn.ensures, vec!["ret >= a"]);
+        assert!(cfg_fn.unconstrained_inputs.is_empty());
+
+        assert!(
+            scan.diagnostics
+                .iter()
+                .any(|d| d.rule == "opaque_field_leak" && d.item_id.ends_with("::Inner")),
+            "bare #[cfg_attr(feature = \"x\", opaque)] should activate opaque auditing: {:?}",
+            scan.diagnostics
+        );
+
+        let spec_fn_item = scan
+            .manifest
+            .items
+            .iter()
+            .find(|i| i.id.ends_with("::helper_spec_fn"))
+            .expect("helper_spec_fn");
+        assert_eq!(
+            spec_fn_item.status,
+            rattle_ir::ContractStatus::NotApplicable
+        );
+
+        let spec_mod_item = scan
+            .manifest
+            .items
+            .iter()
+            .find(|i| i.id.ends_with("::helper_uncontracted"))
+            .expect("helper_uncontracted");
+        assert_eq!(
+            spec_mod_item.status,
+            rattle_ir::ContractStatus::NotApplicable
+        );
+
+        // Ensure `contracts::contract_trait` was NOT misclassified into any item's ensures.
+        assert!(
+            !scan
+                .manifest
+                .items
+                .iter()
+                .any(|i| i.ensures.iter().any(|e| e.contains("contract_trait")))
+        );
+    }
+
+    #[test]
+    fn normalize_rel_path_and_verbatim_prefix_handling() {
+        assert_eq!(
+            normalize_rel_path(Path::new(r"src\foo\.\bar\..\baz.rs")),
+            "src/foo/baz.rs"
+        );
+        assert_eq!(
+            normalize_rel_path(Path::new("./src/a/../lib.rs")),
+            "src/lib.rs"
+        );
+        assert_eq!(
+            strip_root_prefix(
+                Path::new(r"\\?\C:\workspace\repo\src\lib.rs"),
+                Path::new(r"C:\workspace\repo"),
+                None,
+            ),
+            "src/lib.rs"
+        );
+        assert_eq!(
+            strip_root_prefix(
+                Path::new(r"\\?\UNC\server\share\repo\src\lib.rs"),
+                Path::new(r"\\server\share\repo"),
+                None,
+            ),
+            "src/lib.rs"
         );
     }
 }

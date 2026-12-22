@@ -615,3 +615,368 @@ pub fn gated_ok() -> Result<u32, &'static str> {
         "cfg_attr ok_ensures missed: {out}"
     );
 }
+
+#[test]
+fn check_format_sarif_and_stderr_notes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).expect("mkdir");
+    fs::write(
+        root.join("src/my mod.rs"),
+        "pub fn uncontracted(x: u32) -> u32 { x }\n",
+    )
+    .expect("write src/my mod.rs");
+
+    // Also create a baseline file on disk without passing --baseline to verify the stderr reminder.
+    fs::write(
+        root.join("rattle-baseline.json"),
+        "{\"schema_version\":1,\"entries\":[]}\n",
+    )
+    .expect("write baseline");
+
+    let chk = Command::new(bin())
+        .args([
+            "check",
+            "--root",
+            root.to_str().unwrap(),
+            "--format",
+            "sarif",
+        ])
+        .output()
+        .expect("run check sarif");
+    assert_eq!(chk.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&chk.stderr);
+    assert!(
+        stderr.contains("note:") && stderr.contains("--baseline"),
+        "{stderr}"
+    );
+
+    let stdout = String::from_utf8_lossy(&chk.stdout);
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("valid sarif json");
+    assert_eq!(v["version"], "2.1.0");
+    let loc = &v["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"];
+    assert_eq!(loc["uri"], "src/my%20mod.rs");
+    assert_eq!(loc["uriBaseId"], "%SRCROOT%");
+
+    // Workspace root with checked=0 prints include hint on stderr.
+    let ws = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        ws.path().join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/a\"]\nresolver = \"2\"\n",
+    )
+    .expect("write workspace Cargo.toml");
+    let ws_chk = Command::new(bin())
+        .args(["check", "--root", ws.path().to_str().unwrap()])
+        .output()
+        .expect("run check on workspace");
+    assert!(ws_chk.status.success());
+    let ws_err = String::from_utf8_lossy(&ws_chk.stderr);
+    assert!(
+        ws_err.contains("note:") && ws_err.contains("crates/*/src/**/*.rs"),
+        "{ws_err}"
+    );
+}
+
+#[test]
+fn diff_fail_on_removed_and_baseline_update_and_init_force() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).expect("mkdir");
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"
+#[requires(x > 0)]
+pub fn guarded(x: u32) -> u32 { x }
+
+pub fn miss_a() {}
+pub fn miss_b() {}
+"#,
+    )
+    .expect("write lib.rs");
+
+    // init --with-ci creates files; re-run without --force preserves edits; --force overwrites.
+    let init1 = Command::new(bin())
+        .args(["init", "--root", root.to_str().unwrap(), "--with-ci"])
+        .output()
+        .expect("init1");
+    assert!(
+        init1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init1.stderr)
+    );
+    assert!(root.join("rattle.toml").exists());
+    assert!(root.join("AGENTS.md").exists());
+    assert!(root.join(".github/workflows/contracts.yml").exists());
+
+    let base_init = Command::new(bin())
+        .args(["baseline", "--root", root.to_str().unwrap()])
+        .output()
+        .expect("baseline init");
+    assert!(
+        base_init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&base_init.stderr)
+    );
+    assert!(root.join("rattle-baseline.json").exists());
+
+    fs::write(root.join("rattle.toml"), "# custom user comment\n").expect("edit rattle.toml");
+    let init2 = Command::new(bin())
+        .args(["init", "--root", root.to_str().unwrap(), "--with-ci"])
+        .output()
+        .expect("init2");
+    assert!(init2.status.success());
+    assert_eq!(
+        fs::read_to_string(root.join("rattle.toml")).unwrap(),
+        "# custom user comment\n"
+    );
+
+    let init3 = Command::new(bin())
+        .args([
+            "init",
+            "--root",
+            root.to_str().unwrap(),
+            "--with-ci",
+            "--force",
+        ])
+        .output()
+        .expect("init3");
+    assert!(init3.status.success());
+    assert_ne!(
+        fs::read_to_string(root.join("rattle.toml")).unwrap(),
+        "# custom user comment\n"
+    );
+
+    // Baseline shrinking via --update: resolve miss_a.
+    let old_manifest = root.join("old.json");
+    let m1 = Command::new(bin())
+        .args([
+            "manifest",
+            "--root",
+            root.to_str().unwrap(),
+            "-o",
+            old_manifest.to_str().unwrap(),
+        ])
+        .output()
+        .expect("manifest old");
+    assert!(m1.status.success());
+
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"
+#[requires(x > 0)]
+pub fn guarded(x: u32) -> u32 { x }
+
+#[requires(true)]
+pub fn miss_a() {}
+pub fn miss_b() {}
+"#,
+    )
+    .expect("resolve miss_a");
+
+    let shrink = Command::new(bin())
+        .args(["baseline", "--root", root.to_str().unwrap(), "--update"])
+        .output()
+        .expect("baseline shrink");
+    assert!(
+        shrink.status.success(),
+        "{}",
+        String::from_utf8_lossy(&shrink.stderr)
+    );
+    let shrink_out = String::from_utf8_lossy(&shrink.stdout);
+    assert!(
+        shrink_out.contains("resolved=1") && shrink_out.contains("remaining=1"),
+        "{shrink_out}"
+    );
+
+    // Baseline growth rejected without --allow-growth, accepted with --allow-growth.
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"
+pub fn guarded(x: u32) -> u32 { x }
+pub fn miss_b() {}
+pub fn miss_c() {}
+"#,
+    )
+    .expect("remove contract and add miss_c");
+
+    let grow_reject = Command::new(bin())
+        .args(["baseline", "--root", root.to_str().unwrap(), "--update"])
+        .output()
+        .expect("baseline grow reject");
+    assert!(!grow_reject.status.success());
+
+    let grow_allow = Command::new(bin())
+        .args([
+            "baseline",
+            "--root",
+            root.to_str().unwrap(),
+            "--update",
+            "--allow-growth",
+        ])
+        .output()
+        .expect("baseline grow allow");
+    assert!(
+        grow_allow.status.success(),
+        "{}",
+        String::from_utf8_lossy(&grow_allow.stderr)
+    );
+
+    // diff --fail-on-removed returns exit code 1 because `guarded` lost its contract.
+    let new_manifest = root.join("new.json");
+    let m2 = Command::new(bin())
+        .args([
+            "manifest",
+            "--root",
+            root.to_str().unwrap(),
+            "-o",
+            new_manifest.to_str().unwrap(),
+        ])
+        .output()
+        .expect("manifest new");
+    assert!(m2.status.success());
+
+    let diff = Command::new(bin())
+        .args([
+            "diff",
+            old_manifest.to_str().unwrap(),
+            new_manifest.to_str().unwrap(),
+            "--fail-on-removed",
+        ])
+        .output()
+        .expect("diff fail-on-removed");
+    assert_eq!(diff.status.code(), Some(1));
+    let diff_out = String::from_utf8_lossy(&diff.stdout);
+    assert!(diff_out.contains("ContractRemoved"), "{diff_out}");
+}
+
+#[test]
+fn git_changed_since_works_at_repo_root_and_subdir() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path();
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(repo)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Rattle Test"]);
+
+    fs::create_dir_all(repo.join("crates/sub_a/src")).expect("mkdir a");
+    fs::create_dir_all(repo.join("crates/sub_b/src")).expect("mkdir b");
+    fs::write(
+        repo.join("rattle.toml"),
+        "[paths]\ninclude = [\"crates/*/src/**/*.rs\"]\n",
+    )
+    .expect("write root rattle.toml");
+    fs::write(
+        repo.join("crates/sub_a/src/lib.rs"),
+        "pub fn old_missing_a() {}\n",
+    )
+    .expect("write a/lib.rs");
+    fs::write(
+        repo.join("crates/sub_b/src/lib.rs"),
+        "pub fn old_missing_b() {}\n",
+    )
+    .expect("write b/lib.rs");
+
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "base"]);
+
+    fs::write(
+        repo.join("crates/sub_a/src/added.rs"),
+        "#[requires(x > 0)]\npub fn ok_added(x: u32) -> u32 { x }\n",
+    )
+    .expect("write added.rs");
+    run_git(&["add", "crates/sub_a/src/added.rs"]);
+    run_git(&["commit", "-m", "add contracted file"]);
+
+    // Untracked dirty file in sub_a and clean/dirty noise in sub_b.
+    fs::write(
+        repo.join("crates/sub_a/src/dirty.rs"),
+        "pub fn dirty_missing_a() {}\n",
+    )
+    .expect("write dirty.rs");
+
+    // 1. Subdirectory --root crates/sub_a --changed-since HEAD~1
+    let sub_chk = Command::new(bin())
+        .args([
+            "check",
+            "--root",
+            repo.join("crates/sub_a").to_str().unwrap(),
+            "--changed-since",
+            "HEAD~1",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("check subdir changed-since");
+    assert_eq!(sub_chk.status.code(), Some(1));
+    let sub_json: serde_json::Value =
+        serde_json::from_slice(&sub_chk.stdout).expect("valid json subdir");
+    assert_eq!(sub_json["summary"]["total_checked"], 2);
+    assert_eq!(sub_json["summary"]["contracted"], 1);
+    assert_eq!(sub_json["summary"]["missing"], 1);
+    let sub_diags = sub_json["diagnostics"].as_array().unwrap();
+    assert_eq!(sub_diags.len(), 1);
+    assert_eq!(sub_diags[0]["file"], "src/dirty.rs");
+
+    // 2. Repo root --root <repo> --changed-since HEAD~1
+    let root_chk = Command::new(bin())
+        .args([
+            "check",
+            "--root",
+            repo.to_str().unwrap(),
+            "--changed-since",
+            "HEAD~1",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("check repo root changed-since");
+    assert_eq!(root_chk.status.code(), Some(1));
+    let root_json: serde_json::Value =
+        serde_json::from_slice(&root_chk.stdout).expect("valid json root");
+    assert_eq!(root_json["summary"]["total_checked"], 2);
+    assert_eq!(root_json["summary"]["contracted"], 1);
+    assert_eq!(root_json["summary"]["missing"], 1);
+    assert_eq!(
+        root_json["diagnostics"][0]["file"],
+        "crates/sub_a/src/dirty.rs"
+    );
+}
+
+#[test]
+fn check_against_examples_no_std_sensor_passes() {
+    let example_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("examples/no_std_sensor");
+    let chk = Command::new(bin())
+        .args([
+            "check",
+            "--root",
+            example_root.to_str().unwrap(),
+            "--deny-unchecked-calls",
+            "--warn-opaque-entries",
+        ])
+        .output()
+        .expect("check no_std_sensor");
+    assert!(
+        chk.status.success(),
+        "stderr={}\nstdout={}",
+        String::from_utf8_lossy(&chk.stderr),
+        String::from_utf8_lossy(&chk.stdout)
+    );
+    let out = String::from_utf8_lossy(&chk.stdout);
+    assert!(out.contains("missing=0"), "{out}");
+}

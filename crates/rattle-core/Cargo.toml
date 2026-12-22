@@ -12,6 +12,9 @@ description = "no_std runtime primitives and violation handling for rattle-contr
 keywords.workspace = true
 categories.workspace = true
 
+[package.metadata.docs.rs]
+features = ["std", "runtime-checks-debug", "custom-handler", "log", "tracing", "defmt", "portable-atomic"]
+
 [features]
 default = []
 std = []

@@ -1,0 +1,5 @@
+error: nested `old(old(...))` is not allowed
+ --> tests/ui/nested_old.rs:3:11
+  |
+3 | #[ensures(old(old(x)) == ret)]
+  |           ^^^

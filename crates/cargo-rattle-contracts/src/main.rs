@@ -447,6 +447,31 @@ fn cmd_check(
                 d.message.push_str(" (baselined)");
             }
         }
+    } else {
+        let candidate = if cfg.ratchet.baseline.is_absolute() {
+            cfg.ratchet.baseline.clone()
+        } else {
+            root.join(&cfg.ratchet.baseline)
+        };
+        if candidate.is_file() {
+            eprintln!(
+                "note: baseline file exists at `{}`; pass `--baseline {}` to enable ratchet mode",
+                candidate.display(),
+                candidate.display()
+            );
+        }
+    }
+
+    if scan.manifest.summary.total_checked == 0 {
+        let cargo_toml = root.join("Cargo.toml");
+        if cargo_toml.is_file()
+            && let Ok(raw) = read_to_string_bounded(&cargo_toml, MAX_SOURCE_BYTES)
+            && raw.contains("[workspace]")
+        {
+            eprintln!(
+                "note: 0 items checked in Cargo workspace root; consider setting `include = [\"crates/*/src/**/*.rs\"]` in `rattle.toml`"
+            );
+        }
     }
 
     if let Some(m_path) = manifest_out {
@@ -792,8 +817,11 @@ fn git_changed_rs_files(root: &Path, git_ref: &str) -> Result<BTreeSet<String>, 
         .arg("-C")
         .arg(root)
         .args([
+            "-c",
+            "core.quotepath=false",
             "diff",
             "--name-only",
+            "--relative",
             "--end-of-options",
             &format!("{git_ref}...HEAD"),
             "--",
@@ -812,10 +840,31 @@ fn git_changed_rs_files(root: &Path, git_ref: &str) -> Result<BTreeSet<String>, 
             files.insert(p);
         }
     }
+
+    let prefix_out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["-c", "core.quotepath=false", "rev-parse", "--show-prefix"])
+        .output()
+        .map_err(|e| format!("failed running git rev-parse: {e}"))?;
+    let show_prefix = if prefix_out.status.success() {
+        String::from_utf8_lossy(&prefix_out.stdout)
+            .trim_end_matches(['\r', '\n'])
+            .replace('\\', "/")
+    } else {
+        String::new()
+    };
+
     let status_out = Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["status", "--porcelain"])
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+        ])
         .output()
         .map_err(|e| format!("failed running git status: {e}"))?;
     if status_out.status.success() {
@@ -827,8 +876,15 @@ fn git_changed_rs_files(root: &Path, git_ref: &str) -> Result<BTreeSet<String>, 
                     .map_or(raw_path, |(_, dst)| dst)
                     .trim_matches('"')
                     .replace('\\', "/");
-                if dest.ends_with(".rs") {
-                    files.insert(dest);
+                let rel = if show_prefix.is_empty() {
+                    dest
+                } else if let Some(stripped) = dest.strip_prefix(&show_prefix) {
+                    stripped.to_owned()
+                } else {
+                    continue;
+                };
+                if rel.ends_with(".rs") {
+                    files.insert(rel);
                 }
             }
         }

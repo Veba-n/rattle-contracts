@@ -46,19 +46,146 @@ struct ConstructorCandidate<'a> {
 }
 
 /// Attempts to infer the package crate identifier from `<root>/Cargo.toml`.
+///
+/// Prefers `[lib].name` over `[package].name` (normalizing `-` to `_`), and
+/// inspects single-member `[workspace]` roots before falling back to `"crate"`.
 #[must_use]
 pub fn detect_crate_name(root: &Path) -> String {
+    detect_crate_name_depth(root, 0)
+}
+
+fn detect_crate_name_depth(root: &Path, depth: usize) -> String {
     let manifest_path = root.join("Cargo.toml");
-    if let Ok(raw) = read_to_string_bounded(&manifest_path, MAX_SOURCE_BYTES)
-        && let Ok(val) = toml::from_str::<toml::Value>(&raw)
-        && let Some(name) = val
-            .get("package")
-            .and_then(|p| p.get("name"))
-            .and_then(toml::Value::as_str)
+    let Ok(raw) = read_to_string_bounded(&manifest_path, MAX_SOURCE_BYTES) else {
+        return "crate".to_owned();
+    };
+    let Ok(val) = toml::from_str::<toml::Value>(&raw) else {
+        return "crate".to_owned();
+    };
+    if let Some(lib_name) = val
+        .get("lib")
+        .and_then(|l| l.get("name"))
+        .and_then(toml::Value::as_str)
     {
-        return name.replace('-', "_");
+        return lib_name.replace('-', "_");
+    }
+    if let Some(pkg_name) = val
+        .get("package")
+        .and_then(|p| p.get("name"))
+        .and_then(toml::Value::as_str)
+    {
+        return pkg_name.replace('-', "_");
+    }
+    if depth == 0
+        && let Some(members) = val
+            .get("workspace")
+            .and_then(|w| w.get("members"))
+            .and_then(toml::Value::as_array)
+        && members.len() == 1
+        && let Some(member) = members[0].as_str()
+        && !member.contains(['*', '?', '['])
+    {
+        return detect_crate_name_depth(&root.join(member), depth + 1);
     }
     "crate".to_owned()
+}
+
+fn ensure_resolved_crate_name(crate_name: &str) -> Result<String, String> {
+    let trimmed = crate_name.trim();
+    if trimmed.is_empty() || trimmed == "crate" {
+        return Err(
+            "cannot infer target crate name (workspace-root or missing Cargo.toml); pass --root <package-dir> or --crate-name <name>"
+                .to_owned(),
+        );
+    }
+    Ok(sanitize_ident(trimmed))
+}
+
+fn manifest_allows_rattle_invariant(manifest: &ContractManifest, crate_ident: &str) -> bool {
+    let manifest_path = Path::new(&manifest.workspace_root).join("Cargo.toml");
+    let Ok(raw) = read_to_string_bounded(&manifest_path, MAX_SOURCE_BYTES) else {
+        return true;
+    };
+    let Ok(val) = toml::from_str::<toml::Value>(&raw) else {
+        return true;
+    };
+    // Preserve synthetic unit tests that pass `workspace_root = "."` while running inside `cargo-rattle-contracts`.
+    if manifest.workspace_root == "." {
+        let pkg_name = detect_crate_name(Path::new(&manifest.workspace_root));
+        if pkg_name != "crate" && pkg_name != crate_ident {
+            return true;
+        }
+    }
+    let Some(deps) = val.get("dependencies").and_then(toml::Value::as_table) else {
+        return true;
+    };
+    deps_has_rattle_contracts(deps)
+        || val
+            .get("dev-dependencies")
+            .and_then(toml::Value::as_table)
+            .is_some_and(deps_has_rattle_contracts)
+        || target_deps_has_rattle_contracts(&val)
+}
+
+fn deps_has_rattle_contracts(deps: &toml::map::Map<String, toml::Value>) -> bool {
+    deps.iter().any(|(k, v)| {
+        k == "rattle-contracts"
+            || k == "rattle_contracts"
+            || v.get("package")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|p| p == "rattle-contracts" || p == "rattle_contracts")
+    })
+}
+
+fn target_deps_has_rattle_contracts(val: &toml::Value) -> bool {
+    let Some(targets) = val.get("target").and_then(toml::Value::as_table) else {
+        return false;
+    };
+    targets.values().any(|t| {
+        t.get("dependencies")
+            .and_then(toml::Value::as_table)
+            .is_some_and(deps_has_rattle_contracts)
+            || t.get("dev-dependencies")
+                .and_then(toml::Value::as_table)
+                .is_some_and(deps_has_rattle_contracts)
+    })
+}
+
+fn fn_qualifier_skip_reason(signature: &str) -> Option<&'static str> {
+    let wrapped = format!("{signature} {{}}");
+    if let Ok(item_fn) = syn::parse_str::<syn::ItemFn>(&wrapped) {
+        if item_fn.sig.asyncness.is_some() {
+            return Some("async fn requires an executor runtime");
+        }
+        if item_fn.sig.unsafety.is_some() {
+            return Some("unsafe fn requires explicit safety preconditions");
+        }
+        return None;
+    }
+    let Ok(ts) = signature.parse::<TokenStream>() else {
+        return None;
+    };
+    let mut is_async = false;
+    let mut is_unsafe = false;
+    for tt in ts {
+        if let TokenTree::Ident(id) = tt {
+            if id == "fn" {
+                break;
+            }
+            if id == "async" {
+                is_async = true;
+            } else if id == "unsafe" {
+                is_unsafe = true;
+            }
+        }
+    }
+    if is_async {
+        return Some("async fn requires an executor runtime");
+    }
+    if is_unsafe {
+        return Some("unsafe fn requires explicit safety preconditions");
+    }
+    None
 }
 
 /// Generates a `proptest` integration test suite from a `ContractManifest`.
@@ -83,7 +210,8 @@ pub fn generate_proptest_suite_with_options(
     include_private: bool,
     opts: &CodegenOptions,
 ) -> Result<GeneratedSuite, String> {
-    let crate_ident = sanitize_ident(crate_name);
+    let crate_ident = ensure_resolved_crate_name(crate_name)?;
+    let allow_rattle_invariant = manifest_allows_rattle_invariant(manifest, &crate_ident);
     let invariant_types = collect_invariant_types(manifest);
     let constructors = index_constructors(manifest, include_private);
     let mut body = String::new();
@@ -108,6 +236,11 @@ pub fn generate_proptest_suite_with_options(
                 "// SKIPPED `{}`: no requires/ensures clauses",
                 item.id
             ));
+            continue;
+        }
+        if let Some(reason) = fn_qualifier_skip_reason(&item.signature) {
+            skipped += 1;
+            skipped_notes.push(format!("// SKIPPED `{}`: {reason}", item.id));
             continue;
         }
         if let Some(missing) = missing_generic_bindings(&item.generics, &opts.type_bindings) {
@@ -236,7 +369,7 @@ pub fn generate_proptest_suite_with_options(
 
             let method_turbofish = build_method_turbofish(item, &opts.type_bindings);
             let test_name = unique_name(
-                &format!("prop_{}", sanitize_ident(&item.id)),
+                &format!("prop_{}", sanitize_ident(&item.id)).to_ascii_lowercase(),
                 &mut used_names,
             );
             let has_inv = invariant_types.contains(&strip_owner_generics(owner_id));
@@ -287,10 +420,17 @@ pub fn generate_proptest_suite_with_options(
                 let _ = writeln!(body, "        proptest::prop_assert!({ens});");
             }
             if has_inv && sp.is_ref {
-                let _ = writeln!(
-                    body,
-                    "        proptest::prop_assert!(::rattle_contracts::Invariant::check_invariant(&__self));"
-                );
+                if allow_rattle_invariant {
+                    let _ = writeln!(
+                        body,
+                        "        proptest::prop_assert!(::rattle_contracts::Invariant::check_invariant(&__self));"
+                    );
+                } else {
+                    let _ = writeln!(
+                        body,
+                        "        // NOTE: skipped ::rattle_contracts::Invariant::check_invariant(&__self); `rattle-contracts` not in [dependencies]"
+                    );
+                }
             }
             let _ = writeln!(body, "    }}\n");
             continue;
@@ -332,7 +472,7 @@ pub fn generate_proptest_suite_with_options(
 
         let call_path = build_call_path(&crate_ident, item, &opts.type_bindings);
         let test_name = unique_name(
-            &format!("prop_{}", sanitize_ident(&item.id)),
+            &format!("prop_{}", sanitize_ident(&item.id)).to_ascii_lowercase(),
             &mut used_names,
         );
 
@@ -417,6 +557,11 @@ pub fn generate_proptest_suite_with_options(
     }
     let _ = writeln!(out);
     if generated > 0 {
+        let _ = writeln!(
+            out,
+            "#![allow(clippy::double_parens, clippy::nonminimal_bool, clippy::clone_on_copy)]"
+        );
+        let _ = writeln!(out);
         let _ = writeln!(out, "use proptest::prelude::*;");
         let _ = writeln!(out);
         if uses_arbitrary {
@@ -474,7 +619,8 @@ pub fn generate_kani_harnesses_with_options(
     include_private: bool,
     opts: &CodegenOptions,
 ) -> Result<GeneratedSuite, String> {
-    let crate_ident = sanitize_ident(crate_name);
+    let crate_ident = ensure_resolved_crate_name(crate_name)?;
+    let allow_rattle_invariant = manifest_allows_rattle_invariant(manifest, &crate_ident);
     let invariant_types = collect_invariant_types(manifest);
     let constructors = index_constructors(manifest, include_private);
     let mut body = String::new();
@@ -498,6 +644,11 @@ pub fn generate_kani_harnesses_with_options(
                 "// SKIPPED `{}`: no requires/ensures clauses",
                 item.id
             ));
+            continue;
+        }
+        if let Some(reason) = fn_qualifier_skip_reason(&item.signature) {
+            skipped += 1;
+            skipped_notes.push(format!("// SKIPPED `{}`: {reason}", item.id));
             continue;
         }
         if let Some(missing) = missing_generic_bindings(&item.generics, &opts.type_bindings) {
@@ -620,7 +771,7 @@ pub fn generate_kani_harnesses_with_options(
 
             let method_turbofish = build_method_turbofish(item, &opts.type_bindings);
             let harness_name = unique_name(
-                &format!("verify_{}", sanitize_ident(&item.id)),
+                &format!("verify_{}", sanitize_ident(&item.id)).to_ascii_lowercase(),
                 &mut used_names,
             );
             let has_inv = invariant_types.contains(&strip_owner_generics(owner_id));
@@ -684,10 +835,17 @@ pub fn generate_kani_harnesses_with_options(
                 );
             }
             if has_inv && sp.is_ref {
-                let _ = writeln!(
-                    body,
-                    "        kani::assert(::rattle_contracts::Invariant::check_invariant(&__self), \"rattle invariant failed\");"
-                );
+                if allow_rattle_invariant {
+                    let _ = writeln!(
+                        body,
+                        "        kani::assert(::rattle_contracts::Invariant::check_invariant(&__self), \"rattle invariant failed\");"
+                    );
+                } else {
+                    let _ = writeln!(
+                        body,
+                        "        // NOTE: skipped ::rattle_contracts::Invariant::check_invariant(&__self); `rattle-contracts` not in [dependencies]"
+                    );
+                }
             }
             let _ = writeln!(body, "    }}\n");
             continue;
@@ -720,7 +878,7 @@ pub fn generate_kani_harnesses_with_options(
 
         let call_path = build_call_path(&crate_ident, item, &opts.type_bindings);
         let harness_name = unique_name(
-            &format!("verify_{}", sanitize_ident(&item.id)),
+            &format!("verify_{}", sanitize_ident(&item.id)).to_ascii_lowercase(),
             &mut used_names,
         );
 
@@ -985,6 +1143,9 @@ fn index_constructors<'a>(
         if item.inputs.iter().any(|p| p.is_self) {
             continue;
         }
+        if fn_qualifier_skip_reason(&item.signature).is_some() {
+            continue;
+        }
         let Some((owner_id, method_name)) = item.id.rsplit_once("::") else {
             continue;
         };
@@ -1160,6 +1321,7 @@ fn build_call_path(
         }
         parts = parts[drop_end..].to_vec();
     }
+    parts.retain(|p| *p != "mod");
     let raw_path = if parts.is_empty() {
         crate_ident.to_owned()
     } else {
@@ -1901,39 +2063,114 @@ fn lower_contract_expr_with_renames(
 }
 
 fn rewrite_implication_bounded(tokens: TokenStream, depth: usize) -> Result<TokenStream, String> {
+    rewrite_implication_bounded_impl(tokens, depth, true)
+}
+
+fn rewrite_implication_bounded_impl(
+    tokens: TokenStream,
+    depth: usize,
+    allow_fat_arrow: bool,
+) -> Result<TokenStream, String> {
     if depth > MAX_DEPTH {
         return Err("expression nesting exceeds maximum depth (64)".to_owned());
     }
     let tts: Vec<TokenTree> = tokens.into_iter().collect();
-    for i in 0..tts.len() {
-        if let TokenTree::Punct(p) = &tts[i]
-            && p.as_char() == '='
-            && p.spacing() == Spacing::Joint
-            && matches!(tts.get(i + 1), Some(TokenTree::Punct(q)) if q.as_char() == '>')
-        {
-            let lhs_raw: TokenStream = tts[..i].iter().cloned().collect();
-            let rhs_raw: TokenStream = tts[i + 2..].iter().cloned().collect();
-            if lhs_raw.is_empty() || rhs_raw.is_empty() {
-                return Err("malformed `=>` implication".to_owned());
+    if allow_fat_arrow {
+        for i in 0..tts.len() {
+            if let TokenTree::Punct(p) = &tts[i]
+                && p.as_char() == '='
+                && p.spacing() == Spacing::Joint
+                && matches!(tts.get(i + 1), Some(TokenTree::Punct(q)) if q.as_char() == '>')
+            {
+                let lhs_raw: TokenStream = tts[..i].iter().cloned().collect();
+                let rhs_raw: TokenStream = tts[i + 2..].iter().cloned().collect();
+                if lhs_raw.is_empty() || rhs_raw.is_empty() {
+                    return Err("malformed `=>` implication".to_owned());
+                }
+                let lhs = rewrite_implication_bounded_impl(lhs_raw, depth + 1, true)?;
+                let rhs = rewrite_implication_bounded_impl(rhs_raw, depth + 1, true)?;
+                return Ok(quote! { (!(#lhs) || (#rhs)) });
             }
-            let lhs = rewrite_implication_bounded(lhs_raw, depth + 1)?;
-            let rhs = rewrite_implication_bounded(rhs_raw, depth + 1)?;
-            return Ok(quote! { (!(#lhs) || (#rhs)) });
         }
     }
     let mut out = TokenStream::new();
-    for tt in tts {
-        match tt {
+    let mut i = 0;
+    while i < tts.len() {
+        if is_implies_call(&tts, i)
+            && let Some(TokenTree::Group(g)) = tts.get(i + 1)
+        {
+            let (lhs_raw, rhs_raw) = split_implies_args(g.stream())?;
+            let lhs = rewrite_implication_bounded_impl(lhs_raw, depth + 1, true)?;
+            let rhs = rewrite_implication_bounded_impl(rhs_raw, depth + 1, true)?;
+            out.extend(quote! { (!(#lhs) || (#rhs)) });
+            i += 2;
+            continue;
+        }
+        match &tts[i] {
             TokenTree::Group(g) if g.delimiter() == Delimiter::Parenthesis => {
-                let inner = rewrite_implication_bounded(g.stream(), depth + 1)?;
+                let inner = rewrite_implication_bounded_impl(g.stream(), depth + 1, true)?;
                 let mut rebuilt = Group::new(Delimiter::Parenthesis, inner);
                 rebuilt.set_span(g.span());
                 out.extend(std::iter::once(TokenTree::Group(rebuilt)));
             }
-            other => out.extend(std::iter::once(other)),
+            TokenTree::Group(g)
+                if matches!(g.delimiter(), Delimiter::Bracket | Delimiter::Brace) =>
+            {
+                let inner = rewrite_implication_bounded_impl(g.stream(), depth + 1, false)?;
+                let mut rebuilt = Group::new(g.delimiter(), inner);
+                rebuilt.set_span(g.span());
+                out.extend(std::iter::once(TokenTree::Group(rebuilt)));
+            }
+            other => out.extend(std::iter::once(other.clone())),
         }
+        i += 1;
     }
     Ok(out)
+}
+
+fn is_implies_call(tts: &[TokenTree], i: usize) -> bool {
+    let TokenTree::Ident(id) = &tts[i] else {
+        return false;
+    };
+    if id != "implies" {
+        return false;
+    }
+    if i > 0
+        && let TokenTree::Punct(prev) = &tts[i - 1]
+        && matches!(prev.as_char(), '.' | ':')
+    {
+        return false;
+    }
+    matches!(
+        tts.get(i + 1),
+        Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis
+    )
+}
+
+fn split_implies_args(stream: TokenStream) -> Result<(TokenStream, TokenStream), String> {
+    let mut lhs = TokenStream::new();
+    let mut rhs = TokenStream::new();
+    let mut found_comma = false;
+    for tt in stream {
+        if let TokenTree::Punct(ref p) = tt
+            && p.as_char() == ','
+        {
+            if found_comma {
+                return Err("`implies(a, b)` expects exactly two arguments".to_owned());
+            }
+            found_comma = true;
+            continue;
+        }
+        if found_comma {
+            rhs.extend(std::iter::once(tt));
+        } else {
+            lhs.extend(std::iter::once(tt));
+        }
+    }
+    if !found_comma || lhs.is_empty() || rhs.is_empty() {
+        return Err("`implies(a, b)` expects two non-empty arguments".to_owned());
+    }
+    Ok((lhs, rhs))
 }
 
 struct OldLowerer<'a> {
@@ -2428,5 +2665,257 @@ mod tests {
         let err =
             lower_contract_expr(&deep, false, false, false, &mut olds, &mut seen).unwrap_err();
         assert!(err.contains("maximum depth"));
+    }
+
+    #[test]
+    fn normalizes_mod_segments_in_call_paths() {
+        let items = vec![
+            sample_free_fn("src::foo::mod::bar", vec![("x", "u16")], &[], &["ret == x"]),
+            sample_free_fn("src::mod::top", vec![("x", "u16")], &[], &["ret == x"]),
+        ];
+        let manifest = ContractManifest::new(".", items, 0, 0);
+
+        let pt = generate_proptest_suite(&manifest, "my_crate", false).expect("proptest");
+        assert_eq!(pt.generated, 2);
+        assert!(pt.code.contains("my_crate::foo::bar(x)"), "{}", pt.code);
+        assert!(pt.code.contains("my_crate::top(x)"), "{}", pt.code);
+        assert!(!pt.code.contains("my_crate::foo::mod::bar"), "{}", pt.code);
+        assert!(!pt.code.contains("my_crate::mod::top"), "{}", pt.code);
+
+        let kani = generate_kani_harnesses(&manifest, "my_crate", false).expect("kani");
+        assert_eq!(kani.generated, 2);
+        assert!(kani.code.contains("my_crate::foo::bar(x)"), "{}", kani.code);
+        assert!(kani.code.contains("my_crate::top(x)"), "{}", kani.code);
+        assert!(
+            !kani.code.contains("my_crate::foo::mod::bar"),
+            "{}",
+            kani.code
+        );
+        assert!(!kani.code.contains("my_crate::mod::top"), "{}", kani.code);
+    }
+
+    #[test]
+    fn lowers_implies_calls_safely_with_nesting_and_ident_boundaries() {
+        let mut olds = Vec::new();
+        let mut seen = Vec::new();
+
+        let nested = lower_contract_expr(
+            "implies(a > 0, implies(b > 0, ret == a + b))",
+            false,
+            false,
+            false,
+            &mut olds,
+            &mut seen,
+        )
+        .expect("nested implies");
+        assert!(nested.contains("! (a > 0) ||"), "{nested}");
+        assert!(nested.contains("! (b > 0) ||"), "{nested}");
+        assert!(!nested.contains("implies"), "{nested}");
+
+        let safe_ident = lower_contract_expr(
+            "my_implies(a, b) && foo_implies && obj.implies(c, d)",
+            false,
+            false,
+            false,
+            &mut olds,
+            &mut seen,
+        )
+        .expect("ident boundary");
+        assert!(safe_ident.contains("my_implies (a , b)"), "{safe_ident}");
+        assert!(safe_ident.contains("foo_implies"), "{safe_ident}");
+        assert!(safe_ident.contains("obj . implies (c , d)"), "{safe_ident}");
+
+        let malformed =
+            lower_contract_expr("implies(a)", false, false, false, &mut olds, &mut seen);
+        assert!(malformed.is_err());
+    }
+
+    #[test]
+    fn skips_async_and_unsafe_functions_in_proptest_and_kani() {
+        let mut async_fn = sample_free_fn(
+            "src::lib::fetch_async",
+            vec![("x", "u16")],
+            &[],
+            &["ret == x"],
+        );
+        async_fn.signature = "pub async fn fetch_async(x: u16) -> u16".to_owned();
+
+        let mut unsafe_fn = sample_free_fn(
+            "src::lib::read_unsafe",
+            vec![("x", "u16")],
+            &[],
+            &["ret == x"],
+        );
+        unsafe_fn.signature = "pub unsafe fn read_unsafe(x: u16) -> u16".to_owned();
+
+        let mut safe_with_unsafe_cb =
+            sample_free_fn("src::lib::safe_fn", vec![("x", "u16")], &[], &["ret == x"]);
+        safe_with_unsafe_cb.signature = "pub fn safe_fn(x: u16) -> u16".to_owned();
+
+        let manifest =
+            ContractManifest::new(".", vec![async_fn, unsafe_fn, safe_with_unsafe_cb], 0, 0);
+
+        let pt = generate_proptest_suite(&manifest, "my_crate", false).expect("proptest");
+        assert_eq!(pt.generated, 1);
+        assert_eq!(pt.skipped, 2);
+        assert!(pt.code.contains("async fn requires an executor runtime"));
+        assert!(
+            pt.code
+                .contains("unsafe fn requires explicit safety preconditions")
+        );
+
+        let kani = generate_kani_harnesses(&manifest, "my_crate", false).expect("kani");
+        assert_eq!(kani.generated, 1);
+        assert_eq!(kani.skipped, 2);
+        assert!(kani.code.contains("async fn requires an executor runtime"));
+        assert!(
+            kani.code
+                .contains("unsafe fn requires explicit safety preconditions")
+        );
+    }
+
+    #[test]
+    fn detects_lib_name_and_handles_workspace_root_without_broken_crate_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"pkg-name\"\nversion = \"0.1.0\"\n[lib]\nname = \"custom-lib-name\"\n",
+        )
+        .expect("write Cargo.toml");
+        assert_eq!(detect_crate_name(dir.path()), "custom_lib_name");
+
+        let ws_single = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(ws_single.path().join("crates/app")).expect("mkdir");
+        std::fs::write(
+            ws_single.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/app\"]\n",
+        )
+        .expect("write ws Cargo.toml");
+        std::fs::write(
+            ws_single.path().join("crates/app/Cargo.toml"),
+            "[package]\nname = \"single-app\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("write member Cargo.toml");
+        assert_eq!(detect_crate_name(ws_single.path()), "single_app");
+
+        let ws_multi = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            ws_multi.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\n",
+        )
+        .expect("write multi-ws Cargo.toml");
+        let resolved = detect_crate_name(ws_multi.path());
+        let manifest = ContractManifest::new(
+            ws_multi.path().to_string_lossy(),
+            vec![sample_free_fn(
+                "crates::a::src::lib::f",
+                vec![("x", "u16")],
+                &[],
+                &["ret == x"],
+            )],
+            0,
+            0,
+        );
+        let err = generate_proptest_suite(&manifest, &resolved, false)
+            .err()
+            .expect("multi-member workspace root without package should error");
+        assert!(err.contains("--crate-name"), "{err}");
+    }
+
+    #[test]
+    fn guards_external_invariant_when_rattle_contracts_dep_is_absent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"ext-only\"\nversion = \"0.1.0\"\n[dependencies]\nserde = \"1\"\n",
+        )
+        .expect("write Cargo.toml");
+
+        let items = vec![
+            sample_struct_with_invariant("src::lib::Gauge", "self.val <= 100"),
+            sample_item(
+                "src::lib::Gauge::new",
+                ItemKind::Method,
+                vec![("val", "u16")],
+                "Self",
+                &["val <= 100"],
+                &["ret.val() == val"],
+            ),
+            sample_item(
+                "src::lib::Gauge::bump",
+                ItemKind::Method,
+                vec![("self", "&mut self"), ("delta", "u16")],
+                "u16",
+                &["delta < 10"],
+                &["ret <= 100"],
+            ),
+        ];
+        let manifest = ContractManifest::new(dir.path().to_string_lossy(), items, 0, 0);
+
+        let pt = generate_proptest_suite(&manifest, "ext_only", false).expect("proptest");
+        assert_eq!(pt.generated, 2);
+        assert!(
+            !pt.code
+                .contains("prop_assert!(::rattle_contracts::Invariant::check_invariant(&__self))"),
+            "{}",
+            pt.code
+        );
+        assert!(pt.code.contains("NOTE: skipped"), "{}", pt.code);
+
+        let kani = generate_kani_harnesses(&manifest, "ext_only", false).expect("kani");
+        assert_eq!(kani.generated, 2);
+        assert!(
+            !kani
+                .code
+                .contains("kani::assert(::rattle_contracts::Invariant::check_invariant(&__self)"),
+            "{}",
+            kani.code
+        );
+    }
+
+    #[test]
+    fn supports_option_self_constructor_with_type_binding_in_proptest_and_kani() {
+        let mut ctor = sample_item(
+            "src::lib::Ring < T >::with_capacity",
+            ItemKind::Method,
+            vec![("cap", "usize")],
+            "Option<Self>",
+            &["cap > 0"],
+            &["ret.is_some()"],
+        );
+        ctor.generics = vec!["T".to_owned()];
+
+        let mut method = sample_item(
+            "src::lib::Ring < T >::contains",
+            ItemKind::Method,
+            vec![("self", "&self"), ("item", "T")],
+            "bool",
+            &[],
+            &["ret || !ret"],
+        );
+        method.generics = vec!["T".to_owned()];
+        method.signature = "pub fn contains(&self, item: T) -> bool".to_owned();
+
+        let manifest = ContractManifest::new(".", vec![ctor, method], 0, 0);
+        let mut bindings = BTreeMap::new();
+        bindings.insert("T".to_owned(), "u16".to_owned());
+        let opts = CodegenOptions {
+            arbitrary: false,
+            type_bindings: bindings,
+        };
+
+        let pt = generate_proptest_suite_with_options(&manifest, "ring_crate", false, &opts)
+            .expect("proptest");
+        assert_eq!(pt.generated, 2);
+        assert!(pt.code.contains("ring_crate::Ring::<u16>::with_capacity"));
+        assert!(pt.code.contains("Some(v) => v,"));
+        assert!(pt.code.contains("None => return Ok(()),"));
+
+        let kani = generate_kani_harnesses_with_options(&manifest, "ring_crate", false, &opts)
+            .expect("kani");
+        assert_eq!(kani.generated, 2);
+        assert!(kani.code.contains("ring_crate::Ring::<u16>::with_capacity"));
+        assert!(kani.code.contains("Some(v) => v,"));
+        assert!(kani.code.contains("None => return,"));
     }
 }

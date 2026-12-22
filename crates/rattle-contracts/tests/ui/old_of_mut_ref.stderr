@@ -1,0 +1,5 @@
+error: `old(...)` cannot take a mutable reference (`&mut`)
+ --> tests/ui/old_of_mut_ref.rs:3:16
+  |
+3 | #[ensures(*old(&mut x) == 0)]
+  |                ^

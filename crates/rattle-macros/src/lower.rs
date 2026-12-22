@@ -167,6 +167,29 @@ impl Visit<'_> for ImplTraitFinder {
     }
 }
 
+/// Replaces elided reference lifetimes (`&T` / `&mut T`) with `'_` so closure
+/// return annotations compile in Rust 2021 while preserving coercion context.
+fn fill_elided_lifetimes(ty: &Type) -> Type {
+    struct ElidedLifetimeFiller;
+    impl VisitMut for ElidedLifetimeFiller {
+        fn visit_type_reference_mut(&mut self, node: &mut syn::TypeReference) {
+            if node.lifetime.is_none() {
+                node.lifetime = Some(syn::Lifetime::new("'_", node.and_token.span()));
+            }
+            visit_mut::visit_type_reference_mut(self, node);
+        }
+        fn visit_type_bare_fn_mut(&mut self, _node: &mut syn::TypeBareFn) {}
+        fn visit_parenthesized_generic_arguments_mut(
+            &mut self,
+            _node: &mut syn::ParenthesizedGenericArguments,
+        ) {
+        }
+    }
+    let mut cloned = ty.clone();
+    ElidedLifetimeFiller.visit_type_mut(&mut cloned);
+    cloned
+}
+
 fn returns_self_kind(output: &ReturnType) -> ReturnSelfKind {
     let ReturnType::Type(_, ty) = output else {
         return ReturnSelfKind::None;
@@ -412,11 +435,15 @@ fn lower_fn_with_type_invariant(
     let needs_old = !old_bindings.is_empty();
     let original_block = &item_fn.block;
     let is_async = item_fn.sig.asyncness.is_some();
+    let is_unsafe = item_fn.sig.unsafety.is_some();
 
     let ret_annot = match &item_fn.sig.output {
         ReturnType::Default => quote!(),
         ReturnType::Type(_, ty) if returns_impl_trait(ty) => quote!(),
-        ReturnType::Type(_, ty) => quote!(-> #ty),
+        ReturnType::Type(_, ty) => {
+            let filled = fill_elided_lifetimes(ty);
+            quote!(-> #filled)
+        }
     };
     let ret_ty_annot = match &item_fn.sig.output {
         ReturnType::Default => quote!(),
@@ -425,13 +452,24 @@ fn lower_fn_with_type_invariant(
     };
 
     let body_call = if is_async {
+        if is_unsafe {
+            quote! {
+                #[allow(unused_unsafe)]
+                let ret #ret_ty_annot = async { unsafe #original_block }.await;
+            }
+        } else {
+            quote! {
+                let ret #ret_ty_annot = async { #original_block }.await;
+            }
+        }
+    } else if is_unsafe {
         quote! {
-            let ret #ret_ty_annot = async { #original_block }.await;
+            #[allow(unused_unsafe)]
+            let ret = ::rattle_contracts::__core::__rattle_call_once(|| #ret_annot { unsafe #original_block });
         }
     } else {
         quote! {
-            #[allow(clippy::redundant_closure_call)]
-            let ret = (|| #ret_annot #original_block)();
+            let ret = ::rattle_contracts::__core::__rattle_call_once(|| #ret_annot #original_block);
         }
     };
 
@@ -485,10 +523,12 @@ fn lower_fn_with_type_invariant(
                 .attrs
                 .push(syn::parse_quote!(#[::core::contracts::requires(#expr)]));
         }
-        for ens_expr in &core_ensures_candidates {
-            item_fn
-                .attrs
-                .push(syn::parse_quote!(#[::core::contracts::ensures(|ret| #ens_expr)]));
+        if !is_async {
+            for ens_expr in &core_ensures_candidates {
+                item_fn
+                    .attrs
+                    .push(syn::parse_quote!(#[::core::contracts::ensures(|ret| #ens_expr)]));
+            }
         }
     }
     #[cfg(not(feature = "core-contracts"))]

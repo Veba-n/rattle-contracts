@@ -3,6 +3,15 @@
 #[cfg(feature = "std")]
 extern crate std;
 
+#[cfg(all(
+    feature = "custom-handler",
+    not(feature = "portable-atomic"),
+    not(target_has_atomic = "ptr")
+))]
+compile_error!(
+    "rattle-core: `custom-handler` requires pointer-width atomics; enable the `portable-atomic` feature on targets without native `target_has_atomic = \"ptr\"` (e.g., thumbv6m-none-eabi)"
+);
+
 #[cfg(all(feature = "custom-handler", not(feature = "portable-atomic")))]
 use core::sync::atomic::{AtomicPtr, Ordering};
 #[cfg(all(feature = "custom-handler", feature = "portable-atomic"))]
@@ -223,4 +232,11 @@ impl<T: Invariant> MaybeInvariantCheck for T {
     fn __rattle_check_invariant_if_present(&self) -> bool {
         self.check_invariant()
     }
+}
+
+/// Invokes a contracted function body as `FnOnce` so `&mut self -> &mut T` borrows compile.
+#[doc(hidden)]
+#[inline(always)]
+pub fn __rattle_call_once<R, F: FnOnce() -> R>(f: F) -> R {
+    f()
 }

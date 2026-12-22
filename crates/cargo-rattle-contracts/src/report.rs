@@ -110,6 +110,20 @@ fn sarif_level(severity: Severity) -> &'static str {
     }
 }
 
+fn percent_encode_sarif_uri(raw: &str) -> String {
+    let slash_norm = raw.replace('\\', "/");
+    let mut out = String::with_capacity(slash_norm.len());
+    for byte in slash_norm.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
 fn render_sarif(diags: &[Diagnostic]) -> Result<String, String> {
     let mut rule_levels: BTreeMap<&str, &str> = BTreeMap::new();
     for d in diags {
@@ -152,7 +166,8 @@ fn render_sarif(diags: &[Diagnostic]) -> Result<String, String> {
                     {
                         "physicalLocation": {
                             "artifactLocation": {
-                                "uri": d.file.replace('\\', "/")
+                                "uri": percent_encode_sarif_uri(&d.file),
+                                "uriBaseId": "%SRCROOT%"
                             },
                             "region": {
                                 "startLine": d.line.max(1)
@@ -251,5 +266,66 @@ mod tests {
             v["runs"][0]["results"][2]["locations"][0]["physicalLocation"]["region"]["startLine"],
             1
         );
+    }
+
+    #[test]
+    fn sarif_empty_diagnostics_produces_valid_empty_runs() {
+        let summary = ManifestSummary::default();
+        let rendered = render_diagnostics(&[], &summary, OutputFormat::Sarif).expect("empty sarif");
+        let v: serde_json::Value = serde_json::from_str(&rendered).expect("valid json");
+        assert_eq!(
+            v["$schema"],
+            "https://json.schemastore.org/sarif-2.1.0.json"
+        );
+        assert_eq!(v["version"], "2.1.0");
+        assert!(
+            v["runs"][0]["tool"]["driver"]["rules"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(v["runs"][0]["results"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn sarif_normalizes_backslashes_percent_encodes_and_escalates_rule_severity() {
+        let diags = vec![
+            Diagnostic {
+                severity: Severity::Warning,
+                rule: "mixed_rule".to_owned(),
+                item_id: "demo::a".to_owned(),
+                file: r"src\my dir\100% file#1?[a].rs".to_owned(),
+                line: 5,
+                message: "warn first".to_owned(),
+                baseline_eligible: true,
+            },
+            Diagnostic {
+                severity: Severity::Error,
+                rule: "mixed_rule".to_owned(),
+                item_id: "demo::b".to_owned(),
+                file: "src/ok-file_v1~2.rs".to_owned(),
+                line: 12,
+                message: "error second".to_owned(),
+                baseline_eligible: true,
+            },
+        ];
+        let summary = ManifestSummary::default();
+        let rendered = render_diagnostics(&diags, &summary, OutputFormat::Sarif).expect("sarif");
+        let v: serde_json::Value = serde_json::from_str(&rendered).expect("valid json");
+
+        let loc0 =
+            &v["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"];
+        assert_eq!(loc0["uri"], "src/my%20dir/100%25%20file%231%3F%5Ba%5D.rs");
+        assert_eq!(loc0["uriBaseId"], "%SRCROOT%");
+
+        let loc1 =
+            &v["runs"][0]["results"][1]["locations"][0]["physicalLocation"]["artifactLocation"];
+        assert_eq!(loc1["uri"], "src/ok-file_v1~2.rs");
+        assert_eq!(loc1["uriBaseId"], "%SRCROOT%");
+
+        let rules = v["runs"][0]["tool"]["driver"]["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0]["id"], "mixed_rule");
+        assert_eq!(rules[0]["defaultConfiguration"]["level"], "error");
     }
 }

@@ -32,6 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ContractManifest::from_json` and `BaselineFile::load` validate `schema_version == 1` strictly via `rattle_ir::validate_schema_version`, while preserving backward compatibility with `v0.3.0` manifests, baselines, and diffs through additive `#[serde(default)]` fields.
 - `rattle-macros` lowers async postcondition wrappers using `async { ... }.await` for Rust `1.71+` compatibility.
 
+### Fixed
+- **Compatibility, codegen, and CI hardening:** Fixed `mod.rs` path stems, `implies(a, b)` lowering, and `async`/`unsafe` skipping in `proptest`/`kani` codegen; `external_contract_attrs` clause matching, message stripping, and `raw_clauses` tracking; path-qualified and bare marker `#[cfg_attr]` parsing; `#[cfg(test)]` module skipping; `--changed-since` git `--relative` / prefix normalization; SARIF `%SRCROOT%` and URI percent-encoding; `portable-atomic` `compile_error!` guard on targets without native pointer atomics; Edition 2021 `unsafe fn` and nightly `core-contracts` `async fn` lowering; explicit `[package.metadata.docs.rs]` feature sets; and expanded runtime/UI/CLI tests plus bare-metal (`thumbv6m`, `thumbv7em`, `wasm32`), `defmt` MSRV `1.81`, Windows/macOS, and `examples/bank_account` `proptest` CI jobs.
+
 ## [0.3.0] - 2026-12-21
 
 ### Added

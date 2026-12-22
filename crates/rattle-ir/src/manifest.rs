@@ -262,4 +262,49 @@ mod tests {
         assert!(msg.contains("99"));
         assert!(msg.contains("expected 1"));
     }
+
+    #[test]
+    fn rejects_empty_json_object() {
+        let err = ContractManifest::from_json("{}").expect_err("empty object must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("schema_version 0"), "{msg}");
+    }
+
+    #[test]
+    fn minimal_v0_3_0_json_omitting_default_fields_deserializes() {
+        let json = r#"{
+            "schema_version": 1,
+            "workspace_root": ".",
+            "items": [
+                {
+                    "id": "demo::ping",
+                    "kind": "fn",
+                    "visibility": "pub",
+                    "file": "src/lib.rs",
+                    "line": 4,
+                    "signature": "pub fn ping()",
+                    "status": "exempt",
+                    "opaque": false,
+                    "body_hash": "0000"
+                }
+            ]
+        }"#;
+        let manifest = ContractManifest::from_json(json).expect("minimal v0.3.0 JSON should parse");
+        assert_eq!(manifest.items.len(), 1);
+        let item = &manifest.items[0];
+        assert!(item.generics.is_empty());
+        assert!(item.inputs.is_empty());
+        assert!(item.output_ty.is_empty());
+        assert!(item.calls.is_empty());
+        assert!(item.unconstrained_inputs.is_empty());
+        assert!(!item.constrains_output);
+        assert_eq!(item.exit_points, 0);
+        assert!(item.requires.is_empty());
+        assert!(item.ensures.is_empty());
+        assert!(item.invariants.is_empty());
+        assert!(item.loop_invariants.is_empty());
+        assert!(item.spec_refs.is_empty());
+        assert!(item.exempt.is_none());
+        assert_eq!(manifest.summary.total_checked, 0);
+    }
 }

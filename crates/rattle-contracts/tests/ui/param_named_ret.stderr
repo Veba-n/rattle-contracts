@@ -1,0 +1,5 @@
+error: parameter named `ret` conflicts with `#[ensures]` return binding `ret`; rename the parameter
+ --> tests/ui/param_named_ret.rs:4:8
+  |
+4 | fn bad(ret: i32) -> i32 {
+  |        ^^^^^^^^

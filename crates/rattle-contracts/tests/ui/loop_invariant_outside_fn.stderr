@@ -1,0 +1,7 @@
+error: `#[loop_invariant(...)]` must be placed on a loop inside a `#[contract]`, `#[requires]`, or `#[ensures]` function (or use `rattle_contracts::loop_check!(expr)` for standalone loops)
+ --> tests/ui/loop_invariant_outside_fn.rs:3:1
+  |
+3 | #[loop_invariant(true)]
+  | ^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `loop_invariant` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -20,16 +20,26 @@ jobs:
       - run: cargo test --workspace
       - run: cargo test -p rattle-contracts --features custom-handler --test custom_handler_boundary
       - run: cargo test -p rattle-contracts --release --no-default-features --features "std,runtime-checks" --test boundary_matrix
+      - run: cargo test -p rattle-contracts --no-default-features --features "std,runtime-checks-off,runtime-checks" --test compat_matrix
+      - run: cargo test -p rattle-contracts --no-default-features --features "std,runtime-checks,audit-only" --test compat_matrix
+      - run: cargo test -p rattle-contracts --no-default-features --features "std,runtime-checks-debug,custom-handler" --test compat_matrix
+      - run: cargo test -p rattle-contracts --no-default-features --features "std,runtime-checks-debug,log,tracing" --test compat_matrix
       - run: cargo check -p rattle-core --no-default-features
       - run: cargo check -p rattle-core --no-default-features --features defmt
       - run: cargo check -p rattle-contracts --no-default-features --features runtime-checks-debug
       - run: cargo check -p rattle-contracts --no-default-features --features "audit-only,custom-handler,runtime-checks"
+      - run: cargo check -p rattle-contracts --no-default-features --features "runtime-checks-debug,defmt,portable-atomic"
       - run: cargo check --workspace --examples
+      - run: cargo test -p example-bank-account --tests
+      - run: cargo run -p cargo-rattle-contracts -- proptest --root examples/bank_account -o target/bank_account_proptests.rs
+      - run: diff -u examples/bank_account/tests/rattle_proptests.rs target/bank_account_proptests.rs
       - run: cargo check --manifest-path examples/no_std_sensor/Cargo.toml
+      - run: cargo run -p cargo-rattle-contracts -- check --root examples/no_std_sensor --deny-unchecked-calls --warn-opaque-entries
       - run: cargo run -p cargo-rattle-contracts -- check --deny-unchecked-calls --warn-opaque-entries --manifest target/rattle-manifest.json
       - run: cargo run -p cargo-rattle-contracts -- check --format sarif > target/rattle.sarif
       - run: python3 -c "import json; d = json.load(open('target/rattle.sarif')); assert d['version'] == '2.1.0'"
       - run: cargo run -p cargo-rattle-contracts -- map --format mermaid -o target/boundary-map.mmd
+      - run: cargo package --list --allow-dirty -p rattle-ir -p rattle-core -p rattle-macros -p rattle-contracts -p cargo-rattle-contracts
 
   msrv:
     runs-on: ubuntu-latest
@@ -62,3 +72,50 @@ jobs:
       - run: cargo check -p rattle-core -p rattle-ir -p rattle-macros -p rattle-contracts --lib
       - run: cargo check -p rattle-core --no-default-features
       - run: cargo check -p rattle-contracts --no-default-features --features "runtime-checks-debug,log,tracing,portable-atomic"
+
+  msrv-defmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.81.0
+      - name: Isolate Edition 2021 library workspace for Cargo 1.81
+        run: |
+          rm -f Cargo.lock
+          python3 - <<'PY'
+          text = open("Cargo.toml", encoding="utf-8").read()
+          text = text.replace('edition = "2024"', 'edition = "2021"')
+          text = text.replace('rust-version = "1.88"', 'rust-version = "1.81"')
+          for drop in (
+              '    "crates/cargo-rattle-contracts",\n',
+              '    "examples/bank_account",\n',
+              '    "examples/bounded_ring_buffer",\n',
+          ):
+              text = text.replace(drop, "")
+          open("Cargo.toml", "w", encoding="utf-8").write(text)
+          PY
+      - run: cargo check -p rattle-core --no-default-features --features defmt
+      - run: cargo check -p rattle-contracts --no-default-features --features "runtime-checks-debug,defmt,log,tracing,portable-atomic"
+
+  bare-metal-no-std:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv6m-none-eabi,thumbv7em-none-eabihf,wasm32-unknown-unknown
+      - run: cargo check -p rattle-core --target thumbv6m-none-eabi --no-default-features --features "runtime-checks,custom-handler,portable-atomic,log,tracing,defmt"
+      - run: cargo check -p rattle-contracts --target thumbv7em-none-eabihf --no-default-features --features "runtime-checks,custom-handler,log,tracing,defmt"
+      - run: cargo check --manifest-path examples/no_std_sensor/Cargo.toml --target thumbv7em-none-eabihf
+      - run: cargo check --manifest-path examples/no_std_sensor/Cargo.toml --target wasm32-unknown-unknown
+
+  os-matrix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - run: cargo test -p rattle-ir -p cargo-rattle-contracts
+      - run: cargo check -p rattle-contracts --lib

@@ -373,4 +373,121 @@ mod tests {
         assert!(md.contains("src/x\\|y.rs"));
         assert!(md.contains("added\\|ok line2"));
     }
+
+    #[test]
+    fn identical_manifests_produce_empty_diff() {
+        let m = ContractManifest::new(
+            ".",
+            vec![sample_item("a", &["x > 0"], &["ret > 0"], "111")],
+            0,
+            0,
+        );
+        let diff = diff_manifests(&m, &m);
+        assert!(diff.entries.is_empty());
+        assert!(!diff.has_removed_contracts);
+        assert!(diff
+            .to_markdown()
+            .contains("No contract or implementation changes detected."));
+    }
+
+    #[test]
+    fn covers_all_diff_kinds_and_deserializes_without_schema_version() {
+        let mut old_pre = sample_item("fn_pre", &["x > 0"], &[], "1");
+        old_pre.loop_invariants = vec!["i < n".to_owned()];
+        old_pre.spec_refs = vec!["spec::a".to_owned()];
+
+        let mut new_pre = sample_item("fn_pre", &["x > 1"], &[], "1");
+        new_pre.loop_invariants = vec!["i <= n".to_owned()];
+        new_pre.spec_refs = vec!["spec::b".to_owned()];
+
+        let old_post = sample_item("fn_post", &[], &["ret > 0"], "2");
+        let new_post = sample_item("fn_post", &[], &["ret >= 0"], "2");
+
+        let mut old_inv = sample_item("StructInv", &[], &[], "3");
+        old_inv.kind = ItemKind::Struct;
+        old_inv.status = ContractStatus::Contracted;
+        old_inv.invariants = vec!["self.n > 0".to_owned()];
+        old_inv.opaque = false;
+
+        let mut new_inv = old_inv.clone();
+        new_inv.invariants = vec!["self.n >= 0".to_owned()];
+        new_inv.opaque = true;
+
+        let mut old_ex = sample_item("fn_ex", &[], &[], "4");
+        old_ex.status = ContractStatus::Exempt;
+        old_ex.exempt = Some(ExemptionInfo {
+            reason: "legacy reason one".to_owned(),
+            owner: None,
+            expires: None,
+        });
+
+        let mut new_ex = old_ex.clone();
+        new_ex.exempt = Some(ExemptionInfo {
+            reason: "updated reason two".to_owned(),
+            owner: Some("alice".to_owned()),
+            expires: None,
+        });
+
+        let mut old_ex_rm = sample_item("fn_ex_rm", &[], &[], "5");
+        old_ex_rm.status = ContractStatus::Exempt;
+        old_ex_rm.exempt = Some(ExemptionInfo {
+            reason: "temporary exemption".to_owned(),
+            owner: None,
+            expires: None,
+        });
+        let new_ex_rm = sample_item("fn_ex_rm", &["a > 0"], &[], "5");
+
+        let old = ContractManifest::new(
+            ".",
+            vec![old_pre, old_post, old_inv, old_ex, old_ex_rm],
+            0,
+            0,
+        );
+        let added = sample_item("fn_added", &["z > 0"], &[], "6");
+        let new = ContractManifest::new(
+            ".",
+            vec![new_pre, new_post, new_inv, new_ex, new_ex_rm, added],
+            0,
+            0,
+        );
+
+        let diff = diff_manifests(&old, &new);
+        assert!(!diff.has_removed_contracts);
+
+        let find = |id: &str| {
+            diff.entries
+                .iter()
+                .find(|e| e.id == id)
+                .unwrap_or_else(|| panic!("missing diff entry for {id}"))
+        };
+
+        assert_eq!(find("fn_added").kinds, vec![DiffKind::ContractAdded]);
+        assert_eq!(
+            find("fn_pre").kinds,
+            vec![
+                DiffKind::PreconditionChanged,
+                DiffKind::LoopInvariantChanged,
+                DiffKind::SpecRefChanged,
+            ]
+        );
+        assert_eq!(find("fn_post").kinds, vec![DiffKind::PostconditionChanged]);
+        assert_eq!(
+            find("StructInv").kinds,
+            vec![DiffKind::InvariantChanged, DiffKind::OpaqueBoundaryChanged]
+        );
+        assert_eq!(find("fn_ex").kinds, vec![DiffKind::ExemptionReasonChanged]);
+        assert_eq!(
+            find("fn_ex_rm").kinds,
+            vec![DiffKind::ContractAdded, DiffKind::ExemptionRemoved]
+        );
+
+        let raw_no_ver = r#"{
+            "entries": [],
+            "has_removed_contracts": false
+        }"#;
+        let parsed: ManifestDiff =
+            serde_json::from_str(raw_no_ver).expect("ManifestDiff without schema_version");
+        assert_eq!(parsed.schema_version, MANIFEST_SCHEMA_VERSION);
+        assert!(parsed.entries.is_empty());
+    }
 }
