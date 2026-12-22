@@ -269,57 +269,84 @@ pub fn parse_kani_output(
     let mut has_undetermined = false;
     let mut verification_failed = false;
     let mut verification_successful = false;
-    let mut current_check_desc = String::new();
+    let mut current_block = String::new();
+
+    let flush_block = |block: &str,
+                       has_failure: &mut bool,
+                       unwinding_failure: &mut bool,
+                       rattle_unreachable: &mut bool,
+                       cover_satisfied: &mut bool,
+                       cover_unsatisfiable: &mut bool,
+                       has_undetermined: &mut bool| {
+        if block.is_empty() {
+            return;
+        }
+        let lower = block.to_ascii_lowercase();
+        let is_unwinding = lower.contains("unwinding") || lower.contains(".unwind.");
+        let is_rattle_check = lower.contains("rattle");
+        let is_cover_check = block.contains("rattle_post_reachable");
+
+        if is_cover_check {
+            if has_word(block, "SATISFIED") {
+                *cover_satisfied = true;
+            }
+            if has_word(block, "UNSATISFIABLE") || has_word(block, "UNREACHABLE") {
+                *cover_unsatisfiable = true;
+            }
+        }
+
+        if has_word(block, "UNREACHABLE") && is_rattle_check {
+            *rattle_unreachable = true;
+        }
+
+        if has_word(block, "FAILURE") {
+            if is_unwinding {
+                *unwinding_failure = true;
+            } else {
+                *has_failure = true;
+            }
+        }
+
+        if has_word(block, "UNDETERMINED") {
+            *has_undetermined = true;
+        }
+    };
 
     for raw_line in stdout.lines().chain(stderr.lines()) {
         let line = raw_line.trim();
-        if line.is_empty() || line.starts_with("SUMMARY:") || line.starts_with("VERIFICATION:-") {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("SUMMARY:") || line.starts_with("VERIFICATION:-") {
+            flush_block(
+                &current_block,
+                &mut has_failure,
+                &mut unwinding_failure,
+                &mut rattle_unreachable,
+                &mut cover_satisfied,
+                &mut cover_unsatisfiable,
+                &mut has_undetermined,
+            );
+            current_block.clear();
             if line.contains("VERIFICATION:- FAILED") {
                 verification_failed = true;
             } else if line.contains("VERIFICATION:- SUCCESSFUL") {
                 verification_successful = true;
             }
-            current_check_desc.clear();
             continue;
         }
 
         if line.starts_with("Check ") {
-            current_check_desc = line.to_owned();
-        }
-
-        let lower_line = line.to_ascii_lowercase();
-        let lower_desc = current_check_desc.to_ascii_lowercase();
-        let is_unwinding = lower_line.contains("unwinding") || lower_desc.contains("unwinding");
-        let is_rattle_check = lower_line.contains("rattle") || lower_desc.contains("rattle");
-        let is_cover_check = line.contains("rattle_post_reachable")
-            || current_check_desc.contains("rattle_post_reachable");
-
-        if is_cover_check {
-            if has_word(line, "SATISFIED") {
-                cover_satisfied = true;
-            }
-            if has_word(line, "UNSATISFIABLE") || has_word(line, "UNREACHABLE") {
-                cover_unsatisfiable = true;
-            }
-        }
-
-        if has_word(line, "UNREACHABLE") && is_rattle_check {
-            rattle_unreachable = true;
-        }
-
-        if has_word(line, "FAILURE") {
-            if is_unwinding {
-                unwinding_failure = true;
-            } else {
-                has_failure = true;
-            }
-        }
-
-        if has_word(line, "UNDETERMINED")
-            || lower_line.contains("unwinding assertion")
-            || lower_line.contains("unwinding failure")
-        {
-            has_undetermined = true;
+            flush_block(
+                &current_block,
+                &mut has_failure,
+                &mut unwinding_failure,
+                &mut rattle_unreachable,
+                &mut cover_satisfied,
+                &mut cover_unsatisfiable,
+                &mut has_undetermined,
+            );
+            current_block.clear();
         }
 
         if line.contains("VERIFICATION:- FAILED") {
@@ -328,7 +355,21 @@ pub fn parse_kani_output(
         if line.contains("VERIFICATION:- SUCCESSFUL") {
             verification_successful = true;
         }
+
+        if !current_block.is_empty() {
+            current_block.push('\n');
+        }
+        current_block.push_str(line);
     }
+    flush_block(
+        &current_block,
+        &mut has_failure,
+        &mut unwinding_failure,
+        &mut rattle_unreachable,
+        &mut cover_satisfied,
+        &mut cover_unsatisfiable,
+        &mut has_undetermined,
+    );
 
     if has_failure
         || (verification_failed
@@ -868,6 +909,34 @@ Check 1: loop\n\
 VERIFICATION:- INCONCLUSIVE\n";
         assert_eq!(
             parse_kani_output(undet, "", false, None, false, false).0,
+            ProofStatus::Inconclusive
+        );
+
+        // Real Kani format puts `- Status:` BEFORE `- Description:` and emits passing unwinding assertions.
+        let real_kani_ok = "\
+Check 1: foo.unwind.1\n\
+\t - Status: SUCCESS\n\
+\t - Description: \"unwinding assertion loop 0\"\n\
+Check 2: verify_src_lib_account_deposit.cover.1\n\
+\t - Status: SATISFIED\n\
+\t - Description: \"rattle_post_reachable\"\n\
+\t - Location: tests/rattle_kani.rs:14:9 in function verify_src_lib_account_deposit\n\
+VERIFICATION:- SUCCESSFUL\n";
+        assert_eq!(
+            parse_kani_output(real_kani_ok, "", true, None, true, true).0,
+            ProofStatus::Proved
+        );
+
+        let real_kani_unwind_fail = "\
+Check 1: foo.unwind.1\n\
+\t - Status: FAILURE\n\
+\t - Description: \"unwinding assertion loop 0\"\n\
+Check 2: verify_foo.cover.1\n\
+\t - Status: SATISFIED\n\
+\t - Description: \"rattle_post_reachable\"\n\
+VERIFICATION:- FAILED\n";
+        assert_eq!(
+            parse_kani_output(real_kani_unwind_fail, "", false, Some(2), false, false).0,
             ProofStatus::Inconclusive
         );
     }
