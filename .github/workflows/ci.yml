@@ -55,12 +55,6 @@ jobs:
               '    "crates/cargo-rattle-contracts",\n',
               '    "examples/bank_account",\n',
               '    "examples/bounded_ring_buffer",\n',
-              'trybuild = "1"\n',
-              'tokio = { version = "1", features = ["rt", "macros"] }\n',
-              'ignore = "0.4"\n',
-              'globset = "0.4"\n',
-              'clap = { version = "4", features = ["derive"] }\n',
-              'toml = "0.8"\n',
           ):
               text = text.replace(drop, "")
           open("Cargo.toml", "w", encoding="utf-8").write(text)
