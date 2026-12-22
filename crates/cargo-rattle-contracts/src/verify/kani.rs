@@ -304,7 +304,18 @@ pub fn parse_kani_output(
     }
 
     let detail = if !exit_ok {
-        "Kani exited with non-zero status without clean proof summary".to_owned()
+        let hint = stderr
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(|l| l.chars().take(200).collect::<String>());
+        match hint {
+            Some(line) => {
+                format!("Kani exited with non-zero status without clean proof summary: {line}")
+            }
+            None => "Kani exited with non-zero status without clean proof summary".to_owned(),
+        }
     } else if !verification_successful {
         "missing `VERIFICATION:- SUCCESSFUL` in Kani output".to_owned()
     } else {

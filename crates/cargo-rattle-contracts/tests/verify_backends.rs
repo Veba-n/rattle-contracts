@@ -492,7 +492,10 @@ pub fn inc(x: u32) -> u32 {
         root.join("rattle.toml"),
         format!(
             "[verify]\nbackend = \"verus\"\nverifier_bin = \"{}\"\n",
-            mock_verifier_bin().display()
+            mock_verifier_bin()
+                .display()
+                .to_string()
+                .replace('\\', "\\\\")
         ),
     )
     .expect("write rattle.toml");
