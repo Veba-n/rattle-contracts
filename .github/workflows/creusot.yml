@@ -25,7 +25,7 @@ jobs:
       - name: Install pinned Creusot v0.16.0 toolchain
         run: |
           cargo install --locked --git https://github.com/creusot-rs/creusot --tag v0.16.0 cargo-creusot
-          cargo creusot setup
+          cargo creusot setup install
       - name: Build cargo-rattle-contracts
         run: cargo build -p cargo-rattle-contracts
       - name: Run rattle-contracts Creusot verification bridge (positive)
