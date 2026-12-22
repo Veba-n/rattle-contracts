@@ -103,7 +103,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: thumbv6m-none-eabi,thumbv7em-none-eabihf,wasm32-unknown-unknown
-      - run: cargo check -p rattle-core --target thumbv6m-none-eabi --no-default-features --features "runtime-checks,custom-handler,portable-atomic,log,tracing,defmt"
+      - run: cargo check -p rattle-core --target thumbv6m-none-eabi --no-default-features --features "runtime-checks,custom-handler,portable-atomic,log,defmt"
       - run: cargo check -p rattle-contracts --target thumbv7em-none-eabihf --no-default-features --features "runtime-checks,custom-handler,log,tracing,defmt"
       - run: cargo check --manifest-path examples/no_std_sensor/Cargo.toml --target thumbv7em-none-eabihf
       - run: cargo check --manifest-path examples/no_std_sensor/Cargo.toml --target wasm32-unknown-unknown

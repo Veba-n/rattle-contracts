@@ -140,7 +140,7 @@ See the full [Ecosystem & Migration Guide](https://github.com/Veba-n/rattle-cont
 ### MSRV & `docs.rs`
 
 - **MSRV:** Library crates (`rattle-core`, `rattle-ir`, `rattle-macros`, `rattle-contracts`) target **Rust `1.71+`** (Edition 2021); enabling optional `defmt` requires **Rust `1.81+`**. The `cargo-rattle-contracts` CLI targets **Rust `1.88+`** (Edition 2024), while `core-contracts` and `rattle-lint` require **nightly**.
-- **Embedded atomics:** Targets without native pointer CAS atomics (such as `thumbv6m-none-eabi`) must enable `portable-atomic` alongside `custom-handler`.
+- **Embedded atomics:** Targets without native pointer CAS atomics (such as `thumbv6m-none-eabi`) must enable `portable-atomic` alongside `custom-handler`; `tracing` requires native pointer atomics (e.g. `thumbv7em-none-eabihf`), while `log` and `defmt` work on `thumbv6m-none-eabi`.
 - **`docs.rs`:** Documentation builds use default + stable runtime/logging/atomic features (`std`, `runtime-checks-debug`, `custom-handler`, `log`, `tracing`, `defmt`, `portable-atomic`), excluding `core-contracts` (nightly) and `runtime-checks-off`.
 
 See [docs/ecosystem-and-migration.md](https://github.com/Veba-n/rattle-contracts/blob/main/docs/ecosystem-and-migration.md) for the full MSRV matrix, `contracts 0.6.11` migration guide, `external_contract_attrs` recipes, and SARIF Code Scanning workflow.
