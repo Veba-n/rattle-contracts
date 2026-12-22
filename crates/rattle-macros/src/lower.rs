@@ -723,13 +723,13 @@ fn lower_fn_with_type_invariant(
         for req in &contracts.requires {
             let expr = &req.expr;
             item_fn.attrs.push(syn::parse_quote!(
-                #[cfg_attr(creusot, ::creusot_contracts::requires(#expr))]
+                #[cfg_attr(creusot, ::creusot_std::macros::requires(#expr))]
             ));
         }
         for ens in &pre_old_ensures {
             let creusot_ens = rename_bare_ident(&ens.expr, "ret", quote!(result));
             item_fn.attrs.push(syn::parse_quote!(
-                #[cfg_attr(creusot, ::creusot_contracts::ensures(#creusot_ens))]
+                #[cfg_attr(creusot, ::creusot_std::macros::ensures(#creusot_ens))]
             ));
         }
     }
@@ -902,8 +902,8 @@ fn build_type_invariant_impl(
         quote! {
             #[allow(unknown_lints, unexpected_cfgs)]
             #[cfg(creusot)]
-            impl #impl_generics ::creusot_contracts::Invariant for #ident #ty_generics #where_clause {
-                #[::creusot_contracts::logic]
+            impl #impl_generics ::creusot_std::invariant::Invariant for #ident #ty_generics #where_clause {
+                #[::creusot_std::macros::logic]
                 fn invariant(self) -> bool {
                     #((#exprs))&&*
                 }
@@ -1205,7 +1205,7 @@ impl VisitMut for LoopInvariantRewriter {
                 .iter()
                 .map(|c| {
                     let e = &c.expr;
-                    quote!(#[cfg_attr(creusot, ::creusot_contracts::invariant(#e))])
+                    quote!(#[cfg_attr(creusot, ::creusot_std::macros::invariant(#e))])
                 })
                 .collect();
             *expr = syn::parse_quote!({

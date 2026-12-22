@@ -20,25 +20,29 @@ jobs:
       - name: Install pinned nightly toolchain for Creusot
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-12-06
+          toolchain: nightly-2026-10-26
           components: rustfmt, rustc-dev, llvm-tools
       - name: Install pinned Creusot v0.16.0 toolchain
         run: |
-          cargo install --locked --git https://github.com/creusot-rs/creusot --tag v0.16.0 cargo-creusot
-          # cargo-creusot inspects the cwd project and requires a `creusot-std` dependency.
-          rm -rf /tmp/creusot_setup && cargo new --lib /tmp/creusot_setup
-          cd /tmp/creusot_setup
-          cargo add creusot-std --git https://github.com/creusot-rs/creusot --tag v0.16.0
-          cargo creusot setup install
+          rm -rf /tmp/creusot
+          git clone --depth 1 --branch v0.16.0 https://github.com/creusot-rs/creusot /tmp/creusot
+          (cd /tmp/creusot && ./INSTALL)
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          cargo creusot --version
       - name: Build cargo-rattle-contracts
         run: cargo build -p cargo-rattle-contracts
       - name: Run rattle-contracts Creusot verification bridge (positive)
-        run: cargo run -p cargo-rattle-contracts -- verify --root examples/formal_core --backend creusot --manifest target/formal-core-creusot.json --format text
+        run: |
+          rm -rf /tmp/formal_core_creusot
+          cp -r examples/formal_core /tmp/formal_core_creusot
+          sed -i 's|../../crates/rattle-contracts|'"$PWD"'/crates/rattle-contracts|' /tmp/formal_core_creusot/Cargo.toml
+          sed -i 's/features = \["runtime-checks-debug"\]/features = ["runtime-checks-debug", "creusot"]/' /tmp/formal_core_creusot/Cargo.toml
+          (cd /tmp/formal_core_creusot && cargo add creusot-std --git https://github.com/creusot-rs/creusot --tag v0.16.0)
+          cargo run -p cargo-rattle-contracts -- verify --root /tmp/formal_core_creusot --backend creusot --manifest target/formal-core-creusot.json --format text
       - name: Run rattle-contracts Creusot verification bridge (negative mutant)
         run: |
           rm -rf /tmp/formal_core_neg
-          cp -r examples/formal_core /tmp/formal_core_neg
-          sed -i 's|../../crates/rattle-contracts|'"$PWD"'/crates/rattle-contracts|' /tmp/formal_core_neg/Cargo.toml
+          cp -r /tmp/formal_core_creusot /tmp/formal_core_neg
           sed -i 's/ensures(ret == x + 1 && ret > 0)/ensures(ret == x + 2)/' /tmp/formal_core_neg/src/lib.rs
           if cargo run -p cargo-rattle-contracts -- verify --root /tmp/formal_core_neg --backend creusot --format text; then
             echo "::error::Expected Creusot verification to fail on mutated postcondition"
