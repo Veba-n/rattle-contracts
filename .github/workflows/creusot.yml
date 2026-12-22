@@ -16,7 +16,7 @@ jobs:
       - name: Install system dependencies for Creusot and Why3
         run: |
           sudo apt-get update
-          sudo apt-get install -y opam z3 libgmp-dev pkg-config
+          sudo apt-get install -y opam z3 libgmp-dev pkg-config autoconf m4 unzip
       - name: Install pinned nightly toolchain for Creusot
         uses: dtolnay/rust-toolchain@master
         with:
@@ -25,6 +25,7 @@ jobs:
       - name: Install pinned Creusot v0.16.0 toolchain
         run: |
           opam init -y --bare --disable-sandboxing
+          opam option --global depext=false
           rm -rf /tmp/creusot
           git clone --depth 1 --branch v0.16.0 https://github.com/creusot-rs/creusot /tmp/creusot
           (cd /tmp/creusot && ./INSTALL)
