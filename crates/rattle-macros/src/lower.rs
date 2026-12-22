@@ -365,6 +365,10 @@ fn lower_fn_with_type_invariant(
         return Err(err);
     }
 
+    // Preserve pre-OldExtractor `ensures` clauses for formal tool bridges (Creusot, Flux, Mode B Kani).
+    let pre_old_ensures: Vec<Clause> = contracts.ensures.clone();
+    let _ = &pre_old_ensures;
+
     // Extract `old(...)` snapshot bindings across all `ensures` clauses.
     let mut core_ensures_candidates: Vec<Expr> = Vec::new();
     let mut old_extractor = OldExtractor::new();
@@ -704,10 +708,59 @@ fn lower_fn_with_type_invariant(
     inject_hir_marker(&mut new_block, "__RATTLE_MARKER_CONTRACT");
     *item_fn.block = new_block;
 
-    if cfg!(feature = "kani") {
+    if cfg!(any(
+        feature = "kani",
+        feature = "kani-contracts",
+        feature = "creusot",
+        feature = "flux"
+    )) {
         item_fn
             .attrs
             .push(syn::parse_quote!(#[allow(unknown_lints, unexpected_cfgs)]));
+    }
+
+    if cfg!(feature = "creusot") {
+        for req in &contracts.requires {
+            let expr = &req.expr;
+            item_fn.attrs.push(syn::parse_quote!(
+                #[cfg_attr(creusot, ::creusot_contracts::requires(#expr))]
+            ));
+        }
+        for ens in &pre_old_ensures {
+            let creusot_ens = rename_bare_ident(&ens.expr, "ret", quote!(result));
+            item_fn.attrs.push(syn::parse_quote!(
+                #[cfg_attr(creusot, ::creusot_contracts::ensures(#creusot_ens))]
+            ));
+        }
+    }
+
+    if cfg!(feature = "flux") {
+        if let Some(flux_attr) = crate::flux_lower::try_lower_flux_sig(
+            &item_fn.sig,
+            &contracts.requires,
+            &pre_old_ensures,
+            &contracts.invariants,
+        ) {
+            let attr: Attribute = syn::parse_quote!(#flux_attr);
+            item_fn.attrs.push(attr);
+        }
+    }
+
+    if cfg!(feature = "kani-contracts") {
+        for req in &contracts.requires {
+            let expr = &req.expr;
+            item_fn.attrs.push(syn::parse_quote!(
+                #[cfg_attr(kani, kani::requires(#expr))]
+            ));
+        }
+        if let Some(ret_ty) = kani_ensures_ret_ty(&item_fn.sig.output) {
+            for ens in &pre_old_ensures {
+                let kani_ens = rename_bare_ident(&ens.expr, "ret", quote!((*__rattle_res)));
+                item_fn.attrs.push(syn::parse_quote!(
+                    #[cfg_attr(kani, kani::ensures(|__rattle_res: &#ret_ty| #kani_ens))]
+                ));
+            }
+        }
     }
 
     #[cfg(feature = "core-contracts")]
@@ -845,13 +898,95 @@ fn build_type_invariant_impl(
 ) -> TokenStream {
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let exprs: Vec<&Expr> = clauses.iter().map(|c| &c.expr).collect();
+    let creusot_impl = if cfg!(feature = "creusot") {
+        quote! {
+            #[allow(unknown_lints, unexpected_cfgs)]
+            #[cfg(creusot)]
+            impl #impl_generics ::creusot_contracts::Invariant for #ident #ty_generics #where_clause {
+                #[::creusot_contracts::logic]
+                fn invariant(self) -> bool {
+                    #((#exprs))&&*
+                }
+            }
+        }
+    } else {
+        quote!()
+    };
     quote! {
         impl #impl_generics ::rattle_contracts::__core::Invariant for #ident #ty_generics #where_clause {
             fn check_invariant(&self) -> bool {
                 #((#exprs))&&*
             }
         }
+        #creusot_impl
     }
+}
+
+fn rename_bare_ident(expr: &Expr, target: &str, replacement: TokenStream) -> Expr {
+    struct IdentRenamer<'a> {
+        target: &'a str,
+        replacement: TokenStream,
+    }
+    impl VisitMut for IdentRenamer<'_> {
+        fn visit_expr_mut(&mut self, node: &mut Expr) {
+            if let Expr::Path(ep) = node {
+                if ep.qself.is_none()
+                    && ep.path.segments.len() == 1
+                    && ep.path.segments[0].ident == self.target
+                    && ep.path.segments[0].arguments.is_empty()
+                {
+                    let rep = &self.replacement;
+                    *node = syn::parse_quote!(#rep);
+                    return;
+                }
+            }
+            visit_mut::visit_expr_mut(self, node);
+        }
+
+        fn visit_expr_field_mut(&mut self, node: &mut syn::ExprField) {
+            self.visit_expr_mut(&mut node.base);
+        }
+    }
+    let mut cloned = expr.clone();
+    IdentRenamer {
+        target,
+        replacement,
+    }
+    .visit_expr_mut(&mut cloned);
+    cloned
+}
+
+fn kani_ensures_ret_ty(output: &ReturnType) -> Option<Type> {
+    match output {
+        ReturnType::Default => Some(syn::parse_quote!(())),
+        ReturnType::Type(_, ty) => {
+            if returns_impl_trait(ty) || has_elided_lifetime(ty) {
+                None
+            } else {
+                Some((**ty).clone())
+            }
+        }
+    }
+}
+
+fn has_elided_lifetime(ty: &Type) -> bool {
+    struct ElidedFinder(bool);
+    impl Visit<'_> for ElidedFinder {
+        fn visit_type_reference(&mut self, node: &syn::TypeReference) {
+            if node.lifetime.is_none() {
+                self.0 = true;
+            }
+            visit::visit_type_reference(self, node);
+        }
+        fn visit_lifetime(&mut self, node: &syn::Lifetime) {
+            if node.ident == "_" {
+                self.0 = true;
+            }
+        }
+    }
+    let mut f = ElidedFinder(false);
+    f.visit_type(ty);
+    f.0
 }
 
 /// Validates `#[spec_fn]` signatures and bodies against basic impure constructs.
@@ -1049,6 +1184,13 @@ impl VisitMut for LoopInvariantRewriter {
             return;
         }
 
+        let is_unit_loop = matches!(expr, Expr::While(_) | Expr::ForLoop(_));
+        let orig_loop = if cfg!(feature = "creusot") && is_unit_loop {
+            Some(expr.clone())
+        } else {
+            None
+        };
+
         match expr {
             Expr::Loop(l) => self.wrap_loop_body(&mut l.body, &mut l.label, &invs),
             Expr::While(w) => self.wrap_loop_body(&mut w.body, &mut w.label, &invs),
@@ -1058,13 +1200,43 @@ impl VisitMut for LoopInvariantRewriter {
 
         let checks_block = emit_loop_checks_block(&self.fn_name, &invs);
         let loop_expr = expr.clone();
-        *expr = syn::parse_quote!({
-            #checks_block
-            #[allow(unused_labels)]
-            let __rattle_loop_val = #loop_expr;
-            #checks_block
-            __rattle_loop_val
-        });
+        if let Some(orig) = orig_loop {
+            let inv_attrs: Vec<TokenStream> = invs
+                .iter()
+                .map(|c| {
+                    let e = &c.expr;
+                    quote!(#[cfg_attr(creusot, ::creusot_contracts::invariant(#e))])
+                })
+                .collect();
+            *expr = syn::parse_quote!({
+                #[allow(unknown_lints, unexpected_cfgs)]
+                {
+                    #[cfg(creusot)]
+                    {
+                        #(#inv_attrs)*
+                        #orig;
+                    }
+                    #[cfg(not(creusot))]
+                    {
+                        #checks_block
+                        #[allow(unused_labels)]
+                        let __rattle_loop_val = #loop_expr;
+                        #checks_block
+                        __rattle_loop_val
+                    }
+                }
+            });
+        } else {
+            // `loop { ... }` may evaluate to a non-unit `break` value, so statement-position
+            // `#[cfg_attr(creusot, ::creusot_contracts::invariant(...))]` is skipped to avoid E0658.
+            *expr = syn::parse_quote!({
+                #checks_block
+                #[allow(unused_labels)]
+                let __rattle_loop_val = #loop_expr;
+                #checks_block
+                __rattle_loop_val
+            });
+        }
     }
 
     fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {

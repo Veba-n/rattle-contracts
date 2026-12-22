@@ -21,6 +21,12 @@ default = []
 core-contracts = []
 # Emits dual `#[cfg(kani)]` (`kani::assume` / `kani::assert`) and `#[cfg(not(kani))]` runtime checks.
 kani = []
+# Emits `#[cfg_attr(creusot, ::creusot_contracts::{requires,ensures,invariant})]` and `Invariant` impls.
+creusot = []
+# Emits `#[cfg_attr(flux, ::flux_rs::sig(...))]` for the sound refinement subset.
+flux = []
+# Emits Mode B `#[cfg_attr(kani, kani::{requires,ensures})]` function attributes.
+kani-contracts = []
 
 [dependencies]
 proc-macro2.workspace = true

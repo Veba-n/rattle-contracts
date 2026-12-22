@@ -1,3 +1,8 @@
+pub mod creusot;
+pub mod flux;
+pub mod kani;
+pub mod verus;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -11,16 +16,20 @@ use rattle_ir::{
 use serde::{Deserialize, Serialize};
 
 use crate::codegen::{
-    CodegenOptions, GeneratedHarness, collect_invariant_types, detect_crate_name,
-    generate_kani_harnesses_with_options, strip_owner_generics,
+    GeneratedHarness, GeneratedSuite, collect_invariant_types, strip_owner_generics,
 };
-use crate::config::{MAX_JSON_BYTES, RattleConfig, Scope, read_to_string_bounded};
+use crate::config::{
+    MAX_JSON_BYTES, MAX_SOURCE_BYTES, RattleConfig, Scope, read_to_string_bounded,
+};
 use crate::scanner::{Diagnostic, Severity, scan_workspace};
 
+pub use creusot::CreusotBackend;
+pub use flux::FluxBackend;
+pub use kani::KaniBackend;
+pub use verus::VerusBackend;
+
 pub const PROOF_CACHE_SCHEMA_VERSION: u32 = 1;
-const MAX_KANI_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
-const KANI_INSTALL_HINT: &str =
-    "install with `cargo install --locked kani-verifier && cargo kani setup`";
+const MAX_VERIFIER_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProofCache {
@@ -91,11 +100,56 @@ pub struct VerifyOptions {
     pub arbitrary: bool,
     pub type_bindings: BTreeMap<String, String>,
     pub kani_bin: Option<PathBuf>,
+    pub verifier_bin: Option<PathBuf>,
+}
+
+impl VerifyOptions {
+    #[must_use]
+    pub fn resolved_verifier_bin(&self) -> Option<&Path> {
+        self.verifier_bin.as_deref().or(self.kani_bin.as_deref())
+    }
 }
 
 pub struct VerifyOutput {
     pub manifest: ContractManifest,
     pub diagnostics: Vec<Diagnostic>,
+}
+
+pub type BatchResults = BTreeMap<String, (ProofStatus, Option<String>)>;
+
+pub trait VerifierBackend {
+    fn name(&self) -> &'static str;
+
+    fn probe_version(&self, root: &Path, bin_override: Option<&Path>) -> Result<String, String>;
+
+    fn prepare(
+        &self,
+        root: &Path,
+        manifest: &ContractManifest,
+        opts: &VerifyOptions,
+    ) -> Result<GeneratedSuite, String>;
+
+    fn verify_item(
+        &self,
+        root: &Path,
+        harness: &GeneratedHarness,
+        version: &str,
+        opts: &VerifyOptions,
+    ) -> (ProofStatus, Option<String>);
+
+    /// Optional batch execution hook for whole-crate/whole-file verifiers (Creusot, Flux, Verus).
+    /// Returns `Some(Ok(map))` mapping `item_id -> (ProofStatus, Option<String>)`, or `None` to
+    /// fall back to per-item `verify_item`.
+    fn run_batch(
+        &self,
+        _root: &Path,
+        _manifest: &ContractManifest,
+        _suite: &GeneratedSuite,
+        _version: &str,
+        _opts: &VerifyOptions,
+    ) -> Option<Result<BatchResults, String>> {
+        None
+    }
 }
 
 pub fn validate_harness_name(name: &str) -> Result<(), String> {
@@ -105,6 +159,28 @@ pub fn validate_harness_name(name: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+pub(crate) fn sanitize_item_harness_name(item_id: &str) -> String {
+    let mut out = String::from("verify_");
+    for ch in item_id.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    out
+}
+
+pub(crate) fn write_harness_file(path: &Path, code: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+    }
+    std::fs::write(path, code).map_err(|e| format!("failed writing {}: {e}", path.display()))
 }
 
 fn push_len_prefixed(buf: &mut String, val: &str) {
@@ -232,7 +308,7 @@ pub fn compute_proof_cache_key(params: &CacheKeyParams<'_>) -> String {
     fnv1a_hex(&format!("{contract_hash}:{impl_hash}:{opts_hash}"))
 }
 
-fn has_word(line: &str, word: &str) -> bool {
+pub(crate) fn has_word(line: &str, word: &str) -> bool {
     let bytes = line.as_bytes();
     let wbytes = word.as_bytes();
     if wbytes.is_empty() || bytes.len() < wbytes.len() {
@@ -252,246 +328,62 @@ fn has_word(line: &str, word: &str) -> bool {
     false
 }
 
-#[must_use]
-pub fn parse_kani_output(
-    stdout: &str,
-    stderr: &str,
-    exit_ok: bool,
-    unwind: Option<u32>,
-    invariant_checked: bool,
-    had_struct_invariant: bool,
-) -> (ProofStatus, Option<String>) {
-    let mut has_failure = false;
-    let mut unwinding_failure = false;
-    let mut rattle_unreachable = false;
-    let mut cover_satisfied = false;
-    let mut cover_unsatisfiable = false;
-    let mut has_undetermined = false;
-    let mut verification_failed = false;
-    let mut verification_successful = false;
-    let mut current_block = String::new();
-
-    let flush_block = |block: &str,
-                       has_failure: &mut bool,
-                       unwinding_failure: &mut bool,
-                       rattle_unreachable: &mut bool,
-                       cover_satisfied: &mut bool,
-                       cover_unsatisfiable: &mut bool,
-                       has_undetermined: &mut bool| {
-        if block.is_empty() {
-            return;
-        }
-        let lower = block.to_ascii_lowercase();
-        let is_unwinding = lower.contains("unwinding") || lower.contains(".unwind.");
-        let is_rattle_check = lower.contains("rattle");
-        let is_cover_check = block.contains("rattle_post_reachable");
-
-        if is_cover_check {
-            if has_word(block, "SATISFIED") {
-                *cover_satisfied = true;
-            }
-            if has_word(block, "UNSATISFIABLE") || has_word(block, "UNREACHABLE") {
-                *cover_unsatisfiable = true;
-            }
-        }
-
-        if has_word(block, "UNREACHABLE") && is_rattle_check {
-            *rattle_unreachable = true;
-        }
-
-        if has_word(block, "FAILURE") {
-            if is_unwinding {
-                *unwinding_failure = true;
-            } else {
-                *has_failure = true;
-            }
-        }
-
-        if has_word(block, "UNDETERMINED") {
-            *has_undetermined = true;
-        }
-    };
-
-    for raw_line in stdout.lines().chain(stderr.lines()) {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with("SUMMARY:") || line.starts_with("VERIFICATION:-") {
-            flush_block(
-                &current_block,
-                &mut has_failure,
-                &mut unwinding_failure,
-                &mut rattle_unreachable,
-                &mut cover_satisfied,
-                &mut cover_unsatisfiable,
-                &mut has_undetermined,
-            );
-            current_block.clear();
-            if line.contains("VERIFICATION:- FAILED") {
-                verification_failed = true;
-            } else if line.contains("VERIFICATION:- SUCCESSFUL") {
-                verification_successful = true;
-            }
-            continue;
-        }
-
-        if line.starts_with("Check ") {
-            flush_block(
-                &current_block,
-                &mut has_failure,
-                &mut unwinding_failure,
-                &mut rattle_unreachable,
-                &mut cover_satisfied,
-                &mut cover_unsatisfiable,
-                &mut has_undetermined,
-            );
-            current_block.clear();
-        }
-
-        if line.contains("VERIFICATION:- FAILED") {
-            verification_failed = true;
-        }
-        if line.contains("VERIFICATION:- SUCCESSFUL") {
-            verification_successful = true;
-        }
-
-        if !current_block.is_empty() {
-            current_block.push('\n');
-        }
-        current_block.push_str(line);
-    }
-    flush_block(
-        &current_block,
-        &mut has_failure,
-        &mut unwinding_failure,
-        &mut rattle_unreachable,
-        &mut cover_satisfied,
-        &mut cover_unsatisfiable,
-        &mut has_undetermined,
-    );
-
-    if has_failure
-        || (verification_failed
-            && !unwinding_failure
-            && !has_undetermined
-            && !rattle_unreachable
-            && !cover_unsatisfiable)
-    {
-        return (
-            ProofStatus::Counterexample,
-            Some("Kani reported assertion failure / counterexample".to_owned()),
-        );
-    }
-
-    if rattle_unreachable || cover_unsatisfiable {
-        return (
-            ProofStatus::Vacuous,
-            Some("vacuous proof: `rattle_post_reachable` unreachable or unsatisfiable".to_owned()),
-        );
-    }
-
-    if unwinding_failure || has_undetermined {
-        return (
-            ProofStatus::Inconclusive,
-            Some("Kani proof inconclusive (UNDETERMINED or unwinding bound exceeded)".to_owned()),
-        );
-    }
-
-    if exit_ok && verification_successful && cover_satisfied {
-        if had_struct_invariant && !invariant_checked {
-            return (
-                ProofStatus::Skipped,
-                Some("struct invariant omitted (no rattle-contracts dep)".to_owned()),
-            );
-        }
-        if let Some(u) = unwind {
-            return (
-                ProofStatus::BoundedProved,
-                Some(format!("bounded proof succeeded (unwind={u})")),
-            );
-        }
-        return (ProofStatus::Proved, None);
-    }
-
-    let detail = if !exit_ok {
-        "Kani exited with non-zero status without clean proof summary".to_owned()
-    } else if !verification_successful {
-        "missing `VERIFICATION:- SUCCESSFUL` in Kani output".to_owned()
-    } else {
-        "missing `rattle_post_reachable` SATISFIED cover check in Kani output".to_owned()
-    };
-    (ProofStatus::Inconclusive, Some(detail))
+pub(crate) fn read_bounded_pipe<R: Read>(mut reader: R) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let _ = reader
+        .by_ref()
+        .take(MAX_VERIFIER_OUTPUT_BYTES)
+        .read_to_end(&mut buf);
+    buf
 }
 
-fn build_kani_command(kani_bin: Option<&Path>) -> Command {
-    match kani_bin {
-        Some(bin) => Command::new(bin),
-        None => {
-            let mut cmd = Command::new("cargo");
-            cmd.arg("kani");
-            cmd
-        }
-    }
-}
-
-fn probe_kani_version(root: &Path, kani_bin: Option<&Path>) -> Result<String, String> {
-    let mut cmd = build_kani_command(kani_bin);
+pub(crate) fn probe_command_version(
+    mut cmd: Command,
+    root: &Path,
+    label: &str,
+    default_name: &str,
+    install_hint: &str,
+) -> Result<String, String> {
     cmd.arg("--version").current_dir(root);
-    let label = kani_bin.map_or_else(
-        || "`cargo kani`".to_owned(),
-        |p| format!("`{}`", p.display()),
-    );
     let out = cmd
         .output()
-        .map_err(|e| format!("{label} is unavailable ({e}); {KANI_INSTALL_HINT}"))?;
+        .map_err(|e| format!("{label} is unavailable ({e}); {install_hint}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let detail = stderr.trim();
         if detail.is_empty() {
-            return Err(format!("{label} --version failed; {KANI_INSTALL_HINT}"));
+            return Err(format!("{label} --version failed; {install_hint}"));
         }
         return Err(format!(
-            "{label} --version failed ({detail}); {KANI_INSTALL_HINT}"
+            "{label} --version failed ({detail}); {install_hint}"
         ));
     }
     let version = String::from_utf8_lossy(&out.stdout)
         .lines()
         .next()
-        .unwrap_or("kani")
+        .unwrap_or(default_name)
         .trim()
         .to_owned();
     Ok(if version.is_empty() {
-        "kani".to_owned()
+        default_name.to_owned()
     } else {
         version
     })
 }
 
-fn read_bounded_pipe<R: Read>(mut reader: R) -> Vec<u8> {
-    let mut buf = Vec::new();
-    let _ = reader
-        .by_ref()
-        .take(MAX_KANI_OUTPUT_BYTES)
-        .read_to_end(&mut buf);
-    buf
-}
-
-fn run_kani_harness_with_timeout(
+pub(crate) fn run_command_with_timeout(
+    mut cmd: Command,
     root: &Path,
-    kani_bin: Option<&Path>,
-    harness_name: &str,
+    label: &str,
     timeout_secs: u64,
 ) -> Result<(String, String, bool, bool), String> {
-    let mut cmd = build_kani_command(kani_bin);
-    cmd.args(["--tests", "--harness", harness_name])
-        .current_dir(root)
+    cmd.current_dir(root)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("failed spawning Kani for harness `{harness_name}`: {e}"))?;
+        .map_err(|e| format!("failed spawning {label}: {e}"))?;
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -518,9 +410,7 @@ fn run_kani_harness_with_timeout(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!(
-                    "failed waiting on Kani for harness `{harness_name}`: {e}"
-                ));
+                return Err(format!("failed waiting on {label}: {e}"));
             }
         }
     };
@@ -532,19 +422,298 @@ fn run_kani_harness_with_timeout(
     Ok((stdout, stderr, exit_ok, timed_out))
 }
 
-pub fn run_kani_verify(
+/// Strips `//`, `/* ... */` comments (including nested block comments) and string/char literals
+/// while preserving Rust lifetimes like `'a` and `'static`.
+fn strip_comments_and_literals(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+
+    while i < len {
+        // Line comment: // ... \n
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+
+        // Block comment: /* ... */ (supports nesting)
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(' ');
+            continue;
+        }
+
+        // Raw string literal: r"...", r#"..."#, br"...", br#"..."#
+        let raw_start = if bytes[i] == b'r'
+            && (i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_'))
+        {
+            Some(i + 1)
+        } else if i + 1 < len
+            && bytes[i] == b'b'
+            && bytes[i + 1] == b'r'
+            && (i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_'))
+        {
+            Some(i + 2)
+        } else {
+            None
+        };
+        if let Some(mut j) = raw_start {
+            let mut hashes = 0usize;
+            while j < len && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < len && bytes[j] == b'"' {
+                j += 1;
+                while j < len {
+                    if bytes[j] == b'"' {
+                        let mut matched = 0usize;
+                        while matched < hashes
+                            && j + 1 + matched < len
+                            && bytes[j + 1 + matched] == b'#'
+                        {
+                            matched += 1;
+                        }
+                        if matched == hashes {
+                            j += 1 + hashes;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                out.push_str(" \"\" ");
+                i = j;
+                continue;
+            }
+        }
+
+        // Normal or byte string literal: "..." or b"..."
+        if bytes[i] == b'"' || (i + 1 < len && bytes[i] == b'b' && bytes[i + 1] == b'"') {
+            if bytes[i] == b'b' {
+                i += 1;
+            }
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(" \"\" ");
+            continue;
+        }
+
+        // Char literal vs lifetime: 'x' or '\...' vs 'a
+        if bytes[i] == b'\'' {
+            if i + 1 < len && bytes[i + 1] == b'\\' {
+                i += 2;
+                while i < len && bytes[i] != b'\'' && bytes[i] != b'\n' {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if i < len && bytes[i] == b'\'' {
+                    i += 1;
+                }
+                out.push_str(" '' ");
+                continue;
+            }
+            // Single-char literal `'x'` (UTF-8 aware)
+            if let Some(ch) = source[i + 1..].chars().next() {
+                let after = i + 1 + ch.len_utf8();
+                if ch != '\'' && after < len && bytes[after] == b'\'' {
+                    i = after + 1;
+                    out.push_str(" '' ");
+                    continue;
+                }
+            }
+        }
+
+        let ch = source[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+/// Normalizes whitespace around punctuation so `#[ trusted ]` -> `#[trusted]`,
+/// `assume ( false )` -> `assume(false)`, `ensures ( true )` -> `ensures(true)`.
+pub(crate) fn normalize_tokens(stripped: &str) -> String {
+    let mut compact = String::with_capacity(stripped.len());
+    let mut prev_space = false;
+
+    for ch in stripped.chars() {
+        if ch.is_whitespace() {
+            if !prev_space && !compact.is_empty() {
+                compact.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        let is_punct = matches!(ch, '#' | '[' | ']' | '(' | ')' | ':' | '!' | ',');
+        if is_punct && compact.ends_with(' ') {
+            compact.pop();
+        }
+        compact.push(ch);
+        prev_space = is_punct;
+    }
+    compact
+}
+
+pub(crate) fn contains_ident_pattern(haystack: &str, pattern: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut idx = 0usize;
+    while let Some(rel) = haystack[idx..].find(pattern) {
+        let start = idx + rel;
+        let left_ok =
+            start == 0 || (!bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_');
+        if left_ok {
+            return true;
+        }
+        idx = start + 1;
+    }
+    false
+}
+
+/// Audits Rust/verifier source for proof escape hatches and vacuous `ensures(true)` tautologies.
+/// Strips comments and string/char literals first to avoid false positives.
+#[must_use]
+pub fn audit_no_proof_escapes(source: &str, backend: &str) -> Vec<String> {
+    let stripped = strip_comments_and_literals(source);
+    let norm = normalize_tokens(&stripped);
+    let mut findings = Vec::new();
+
+    match backend {
+        "creusot" => {
+            if norm.contains("#[trusted]") {
+                findings.push("#[trusted]".to_owned());
+            }
+            if norm.contains("#[creusot_contracts::trusted]")
+                || norm.contains("#[::creusot_contracts::trusted]")
+            {
+                findings.push("#[creusot_contracts::trusted]".to_owned());
+            }
+            if contains_ident_pattern(&norm, "proof_assert!(false)") {
+                findings.push("proof_assert!(false)".to_owned());
+            }
+        }
+        "flux" => {
+            if norm.contains("#[flux_rs::trusted]") || norm.contains("#[::flux_rs::trusted]") {
+                findings.push("#[flux_rs::trusted]".to_owned());
+            }
+            if norm.contains("#[trusted]") {
+                findings.push("#[trusted]".to_owned());
+            }
+            if contains_ident_pattern(&norm, "assume(false)") {
+                findings.push("assume(false)".to_owned());
+            }
+        }
+        "verus" => {
+            if contains_ident_pattern(&norm, "admit(") {
+                findings.push("admit(".to_owned());
+            }
+            if contains_ident_pattern(&norm, "assume(false)") {
+                findings.push("assume(false)".to_owned());
+            }
+            if norm.contains("#[verifier::admit]") {
+                findings.push("#[verifier::admit]".to_owned());
+            }
+            if norm.contains("#[verifier::external_body]") {
+                findings.push("#[verifier::external_body]".to_owned());
+            }
+        }
+        "kani" if contains_ident_pattern(&norm, "kani::assume(false)") => {
+            findings.push("kani::assume(false)".to_owned());
+        }
+        _ => {}
+    }
+
+    if matches!(backend, "creusot" | "flux" | "verus")
+        && contains_ident_pattern(&norm, "ensures(true)")
+    {
+        findings.push("ensures(true)".to_owned());
+    }
+
+    findings
+}
+
+/// Scans unique source files referenced by the given items for proof escape hatches.
+/// Returns `file -> Vec<finding>` for any file with non-empty findings or unreadable source.
+pub(crate) fn scan_item_files_for_escapes(
+    root: &Path,
+    items: &[&ContractItem],
+    backend: &str,
+) -> BTreeMap<String, Vec<String>> {
+    let mut files: BTreeSet<&str> = BTreeSet::new();
+    for item in items {
+        files.insert(item.file.as_str());
+    }
+    let mut flagged = BTreeMap::new();
+    for file in files {
+        let full_path = root.join(file);
+        match read_to_string_bounded(&full_path, MAX_SOURCE_BYTES) {
+            Ok(src) => {
+                let findings = audit_no_proof_escapes(&src, backend);
+                if !findings.is_empty() {
+                    flagged.insert(file.to_owned(), findings);
+                }
+            }
+            Err(e) => {
+                flagged.insert(
+                    file.to_owned(),
+                    vec![format!("failed reading source for escape audit ({e})")],
+                );
+            }
+        }
+    }
+    flagged
+}
+
+fn select_backend(name: &str) -> Result<Box<dyn VerifierBackend>, String> {
+    match name {
+        "kani" => Ok(Box::new(KaniBackend)),
+        "creusot" => Ok(Box::new(CreusotBackend)),
+        "flux" => Ok(Box::new(FluxBackend)),
+        "verus" => Ok(Box::new(VerusBackend)),
+        other => Err(format!(
+            "unsupported verify backend `{other}` (supported: `kani`, `creusot`, `flux`, `verus`)"
+        )),
+    }
+}
+
+pub fn run_verify(
     root: &Path,
     cfg: &RattleConfig,
     opts: &VerifyOptions,
 ) -> Result<VerifyOutput, String> {
-    if opts.backend != "kani" {
-        return Err(format!(
-            "unsupported verify backend `{}` (supported: `kani`)",
-            opts.backend
-        ));
-    }
-
-    let backend_version = probe_kani_version(root, opts.kani_bin.as_deref())?;
+    let backend = select_backend(&opts.backend)?;
+    let bin_override = opts.resolved_verifier_bin();
+    let backend_version = backend.probe_version(root, bin_override)?;
 
     let scope = if opts.include_private {
         Some(Scope::All)
@@ -556,27 +725,7 @@ pub fn run_kani_verify(
         scan.manifest.workspace_root = root.to_string_lossy().into_owned();
     }
 
-    let crate_name = detect_crate_name(root);
-    let codegen_opts = CodegenOptions {
-        arbitrary: opts.arbitrary,
-        type_bindings: opts.type_bindings.clone(),
-        unwind: opts.unwind,
-    };
-    let suite = generate_kani_harnesses_with_options(
-        &scan.manifest,
-        &crate_name,
-        opts.include_private,
-        &codegen_opts,
-    )?;
-
-    if let Some(parent) = opts.harness_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
-    }
-    std::fs::write(&opts.harness_path, &suite.code)
-        .map_err(|e| format!("failed writing {}: {e}", opts.harness_path.display()))?;
+    let suite = backend.prepare(root, &scan.manifest, opts)?;
 
     let boundary = build_boundary_map(&scan.manifest);
     let invariant_types = collect_invariant_types(&scan.manifest);
@@ -605,9 +754,15 @@ pub fn run_kani_verify(
         snapshot_items.iter().map(|i| (i.id.as_str(), i)).collect();
 
     let mut updated_items = scan.manifest.items;
-    let mut diagnostics = Vec::new();
+    struct PendingItem<'a> {
+        idx: usize,
+        cache_key: String,
+        harness: &'a GeneratedHarness,
+        had_struct_invariant: bool,
+    }
+    let mut pending: Vec<PendingItem<'_>> = Vec::new();
 
-    for item in &mut updated_items {
+    for (idx, item) in updated_items.iter_mut().enumerate() {
         let Some(gen_entry) = harnesses_by_id.get(item.id.as_str()).copied() else {
             continue;
         };
@@ -665,43 +820,82 @@ pub fn run_kani_verify(
             {
                 item.proof = cached.clone();
             } else {
-                let (stdout, stderr, exit_ok, timed_out) = run_kani_harness_with_timeout(
-                    root,
-                    opts.kani_bin.as_deref(),
-                    harness_name,
-                    opts.timeout_secs,
-                )?;
-                let (status, detail) = if timed_out {
+                pending.push(PendingItem {
+                    idx,
+                    cache_key,
+                    harness: gen_entry,
+                    had_struct_invariant,
+                });
+            }
+        }
+    }
+
+    if !pending.is_empty() {
+        let batch_manifest = ContractManifest::new(
+            scan.manifest.workspace_root.clone(),
+            snapshot_items.clone(),
+            scan.manifest.summary.tautology_warnings,
+            scan.manifest.summary.opaque_violations,
+        );
+        if let Some(batch_res) =
+            backend.run_batch(root, &batch_manifest, &suite, &backend_version, opts)
+        {
+            let outcomes = batch_res?;
+            for p in pending {
+                let item = &mut updated_items[p.idx];
+                let (status, detail) = outcomes.get(&item.id).cloned().unwrap_or_else(|| {
                     (
                         ProofStatus::Inconclusive,
                         Some(format!(
-                            "Kani timed out after {}s for harness `{harness_name}`",
-                            opts.timeout_secs
+                            "{} did not report a proof result for `{}`",
+                            backend.name(),
+                            item.id
                         )),
                     )
-                } else {
-                    parse_kani_output(
-                        &stdout,
-                        &stderr,
-                        exit_ok,
-                        opts.unwind,
-                        gen_entry.invariant_checked,
-                        had_struct_invariant,
-                    )
-                };
+                });
                 item.proof = ProofInfo {
                     status,
                     backend: Some(opts.backend.clone()),
                     backend_version: Some(backend_version.clone()),
-                    harness: Some(harness_name.clone()),
+                    harness: p.harness.harness_name.clone(),
                     unwind: opts.unwind,
-                    cache_key: Some(cache_key),
+                    cache_key: Some(p.cache_key),
+                    detail,
+                };
+                cache.entries.insert(item.id.clone(), item.proof.clone());
+            }
+        } else {
+            for p in pending {
+                let item = &mut updated_items[p.idx];
+                let (mut status, mut detail) =
+                    backend.verify_item(root, p.harness, &backend_version, opts);
+                if opts.backend == "kani"
+                    && p.had_struct_invariant
+                    && !p.harness.invariant_checked
+                    && matches!(status, ProofStatus::Proved | ProofStatus::BoundedProved)
+                {
+                    status = ProofStatus::Skipped;
+                    detail = Some("struct invariant omitted (no rattle-contracts dep)".to_owned());
+                }
+                item.proof = ProofInfo {
+                    status,
+                    backend: Some(opts.backend.clone()),
+                    backend_version: Some(backend_version.clone()),
+                    harness: p.harness.harness_name.clone(),
+                    unwind: opts.unwind,
+                    cache_key: Some(p.cache_key),
                     detail,
                 };
                 cache.entries.insert(item.id.clone(), item.proof.clone());
             }
         }
+    }
 
+    let mut diagnostics = Vec::new();
+    for item in &updated_items {
+        if !harnesses_by_id.contains_key(item.id.as_str()) {
+            continue;
+        }
         match item.proof.status {
             ProofStatus::Counterexample => {
                 diagnostics.push(Diagnostic {
@@ -710,11 +904,9 @@ pub fn run_kani_verify(
                     item_id: item.id.clone(),
                     file: item.file.clone(),
                     line: item.line,
-                    message: item
-                        .proof
-                        .detail
-                        .clone()
-                        .unwrap_or_else(|| format!("Kani found counterexample for `{}`", item.id)),
+                    message: item.proof.detail.clone().unwrap_or_else(|| {
+                        format!("{} found counterexample for `{}`", opts.backend, item.id)
+                    }),
                     baseline_eligible: false,
                 });
             }
@@ -810,6 +1002,21 @@ pub fn run_kani_verify(
     })
 }
 
+#[allow(dead_code)] // Retained for parity with v0.5.0 verify module API.
+pub fn run_kani_verify(
+    root: &Path,
+    cfg: &RattleConfig,
+    opts: &VerifyOptions,
+) -> Result<VerifyOutput, String> {
+    if opts.backend != "kani" {
+        return Err(format!(
+            "unsupported verify backend `{}` (supported: `kani`)",
+            opts.backend
+        ));
+    }
+    run_verify(root, cfg, opts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -851,94 +1058,6 @@ mod tests {
         assert!(validate_harness_name("bad-name").is_err());
         assert!(validate_harness_name("bad;rm -rf /").is_err());
         assert!(validate_harness_name("bad name").is_err());
-    }
-
-    #[test]
-    fn parses_kani_outputs_strictly() {
-        let ok_out = "\
-Check 1: verify_add.assertion.1 - rattle ensures failed\n\
-\t - Status: SUCCESS\n\
-Check 2: verify_add.cover.1 - rattle_post_reachable\n\
-\t - Status: SATISFIED\n\
-VERIFICATION:- SUCCESSFUL\n";
-        assert_eq!(
-            parse_kani_output(ok_out, "", true, None, false, false).0,
-            ProofStatus::Proved
-        );
-        assert_eq!(
-            parse_kani_output(ok_out, "", true, Some(4), false, false).0,
-            ProofStatus::BoundedProved
-        );
-        assert_eq!(
-            parse_kani_output(ok_out, "", true, None, false, true),
-            (
-                ProofStatus::Skipped,
-                Some("struct invariant omitted (no rattle-contracts dep)".to_owned())
-            )
-        );
-
-        let vacuous_cover = "\
-Check 1: rattle ensures failed\n\
-\t - Status: UNREACHABLE\n\
-Check 2: rattle_post_reachable\n\
-\t - Status: UNSATISFIABLE\n\
-VERIFICATION:- SUCCESSFUL\n";
-        assert_eq!(
-            parse_kani_output(vacuous_cover, "", true, None, false, false).0,
-            ProofStatus::Vacuous
-        );
-
-        let cex = "\
-Check 1: rattle ensures failed\n\
-\t - Status: FAILURE\n\
-VERIFICATION:- FAILED\n";
-        assert_eq!(
-            parse_kani_output(cex, "", false, None, false, false).0,
-            ProofStatus::Counterexample
-        );
-
-        let missing_cover = "VERIFICATION:- SUCCESSFUL\n";
-        assert_eq!(
-            parse_kani_output(missing_cover, "", true, None, false, false).0,
-            ProofStatus::Inconclusive
-        );
-
-        let undet = "\
-Check 1: loop\n\
-\t - Status: UNDETERMINED\n\
-VERIFICATION:- INCONCLUSIVE\n";
-        assert_eq!(
-            parse_kani_output(undet, "", false, None, false, false).0,
-            ProofStatus::Inconclusive
-        );
-
-        // Real Kani format puts `- Status:` BEFORE `- Description:` and emits passing unwinding assertions.
-        let real_kani_ok = "\
-Check 1: foo.unwind.1\n\
-\t - Status: SUCCESS\n\
-\t - Description: \"unwinding assertion loop 0\"\n\
-Check 2: verify_src_lib_account_deposit.cover.1\n\
-\t - Status: SATISFIED\n\
-\t - Description: \"rattle_post_reachable\"\n\
-\t - Location: tests/rattle_kani.rs:14:9 in function verify_src_lib_account_deposit\n\
-VERIFICATION:- SUCCESSFUL\n";
-        assert_eq!(
-            parse_kani_output(real_kani_ok, "", true, None, true, true).0,
-            ProofStatus::Proved
-        );
-
-        let real_kani_unwind_fail = "\
-Check 1: foo.unwind.1\n\
-\t - Status: FAILURE\n\
-\t - Description: \"unwinding assertion loop 0\"\n\
-Check 2: verify_foo.cover.1\n\
-\t - Status: SATISFIED\n\
-\t - Description: \"rattle_post_reachable\"\n\
-VERIFICATION:- FAILED\n";
-        assert_eq!(
-            parse_kani_output(real_kani_unwind_fail, "", false, Some(2), false, false).0,
-            ProofStatus::Inconclusive
-        );
     }
 
     #[test]
@@ -998,5 +1117,55 @@ VERIFICATION:- FAILED\n";
 
         std::fs::write(&p, r#"{"schema_version":99,"entries":{}}"#).expect("write");
         assert!(ProofCache::load_fail_closed(&p).entries.is_empty());
+    }
+
+    #[test]
+    fn audits_proof_escapes_and_ignores_comments_and_strings() {
+        let clean = r#"
+            /// Docs mentioning #[trusted], admit(), assume(false), ensures(true)
+            /* Block comment /* nested #[verifier::external_body] */ */
+            pub fn ok<'a>(x: &'a i32) -> i32 {
+                let s = "admit() #[flux_rs::trusted] ensures(true)";
+                let c = 'x';
+                *x
+            }
+        "#;
+        assert!(audit_no_proof_escapes(clean, "creusot").is_empty());
+        assert!(audit_no_proof_escapes(clean, "flux").is_empty());
+        assert!(audit_no_proof_escapes(clean, "verus").is_empty());
+        assert!(audit_no_proof_escapes(clean, "kani").is_empty());
+
+        assert_eq!(
+            audit_no_proof_escapes("#[ trusted ]\npub fn f() {}", "creusot"),
+            vec!["#[trusted]"]
+        );
+        assert_eq!(
+            audit_no_proof_escapes("#[creusot_contracts::trusted]\nfn f() {}", "creusot"),
+            vec!["#[creusot_contracts::trusted]"]
+        );
+        assert_eq!(
+            audit_no_proof_escapes("proof_assert!(false);", "creusot"),
+            vec!["proof_assert!(false)"]
+        );
+        assert_eq!(
+            audit_no_proof_escapes("#[flux_rs::trusted]\nfn f() {}", "flux"),
+            vec!["#[flux_rs::trusted]"]
+        );
+        assert_eq!(
+            audit_no_proof_escapes("assume(false);", "flux"),
+            vec!["assume(false)"]
+        );
+        assert_eq!(
+            audit_no_proof_escapes("admit();\n#[verifier::external_body]", "verus"),
+            vec!["admit(", "#[verifier::external_body]"]
+        );
+        assert_eq!(
+            audit_no_proof_escapes("kani::assume(false);", "kani"),
+            vec!["kani::assume(false)"]
+        );
+        assert_eq!(
+            audit_no_proof_escapes("#[ensures(true)]\nfn f() {}", "creusot"),
+            vec!["ensures(true)"]
+        );
     }
 }

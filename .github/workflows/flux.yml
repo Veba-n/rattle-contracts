@@ -1,0 +1,38 @@
+name: Flux Verification (Advisory)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  flux:
+    runs-on: ubuntu-latest
+    # Advisory until Flux CI is verified green on a pinned nightly/container image.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Z3 and system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y z3 libz3-dev
+      - name: Install pinned nightly toolchain with rustc-dev and llvm-tools-preview
+        uses: dtolnay/rust-toolchain@nightly-2025-05-01
+        with:
+          components: rustc-dev, llvm-tools-preview
+      - name: Install liquid-fixpoint and Flux (cargo xtask install)
+        run: |
+          git clone --depth 1 https://github.com/ucsd-progsys/liquid-fixpoint.git /tmp/liquid-fixpoint
+          (cd /tmp/liquid-fixpoint && stack install)
+          git clone --depth 1 https://github.com/flux-rs/flux.git /tmp/flux
+          (cd /tmp/flux && cargo xtask install)
+      - name: Build cargo-rattle-contracts
+        run: cargo build -p cargo-rattle-contracts
+      - name: Run rattle-contracts Flux verification bridge
+        run: cargo run -p cargo-rattle-contracts -- verify --root examples/bank_account --backend flux --manifest target/bank-account-flux.json --format text
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flux-proof-manifest
+          path: target/bank-account-flux.json
+          if-no-files-found: warn

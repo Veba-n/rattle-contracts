@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-22
+
+### Added
+- **Deductive & Refinement Verification Bridges (`VerifierBackend`):**
+  - Refactored `cargo-rattle-contracts` verification into a `VerifierBackend` trait (`verify/{mod,kani,creusot,flux,verus}.rs`) with `verify --backend <kani|creusot|flux|verus>`, `--verifier-bin` (keeping `--kani-bin`), `[verify].verifier_bin`, and `doctor` probes for `cargo-creusot`, `cargo-flux`, `rustc-flux`, and `verus`.
+  - Reuses `rattle-ir` `ProofStatus::Proved` (`backend: "creusot"|"flux"|"verus"`) vs. `BoundedProved` (Kani with `--unwind`) with zero breaking schema changes (`schema_version = 1`).
+  - Added `creusot`, `flux`, and `kani-contracts` (Mode B `-Zfunction-contracts` with `(*__rattle_res)` and `#[kani::modifies]` note) feature flags in `rattle-macros` / `rattle-contracts`, gated via `#[cfg(feature = "...")]` emitting `#[cfg_attr(...)]` with `#[allow(unknown_lints, unexpected_cfgs)]`.
+  - Added Creusot (`impl ::creusot_contracts::Invariant` trait on structs/enums + `result`/`old(...)` lowering), Flux (`flux_lower.rs` sound non-`old` scalar/slice `.len()` refinement subset; unsupported items marked `skipped`), and standalone `verus` codegen (`cargo rattle-contracts verus`, `verus! { ... }` with `old(self).field`, `==>`, pure `#[spec_fn]`, skipping unsupported/unavailable bodies without `external_body`/`admit()`).
+  - Added `audit_no_proof_escapes` (comment/literal-aware) blocking `trusted`, `admit()`, `#[verifier::admit]`, `#[verifier::external_body]`, `assume(false)`, `proof_assert!(false)`, `kani::assume(false)`, and `ensures(true)` — audited on source files and generated Verus modules (including `prepare()`).
+  - Added cross-platform compiled mock-verifier integration suite (`tests/verify_backends.rs`) and advisory CI workflows [`.github/workflows/creusot.yml`](.github/workflows/creusot.yml), [`.github/workflows/flux.yml`](.github/workflows/flux.yml), and [`.github/workflows/verus.yml`](.github/workflows/verus.yml) (`continue-on-error: true` until upstream verifier toolchains are verified green on CI).
+
 ## [0.5.0] - 2026-12-22
 
 ### Added

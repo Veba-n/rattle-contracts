@@ -1,0 +1,30 @@
+name: Creusot Verification (Advisory)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  creusot:
+    runs-on: ubuntu-latest
+    # Advisory until Creusot CI is verified green on a pinned toolchain/container image.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Creusot toolchain
+        run: |
+          # Pinned Creusot CLI & Why3/Z3 setup (advisory)
+          cargo install --locked --git https://github.com/creusot-rs/creusot --tag v0.3.0 cargo-creusot
+          cargo creusot setup
+      - name: Build cargo-rattle-contracts
+        run: cargo build -p cargo-rattle-contracts
+      - name: Run rattle-contracts Creusot verification bridge
+        run: cargo run -p cargo-rattle-contracts -- verify --root examples/bank_account --backend creusot --manifest target/bank-account-creusot.json --format text
+      - uses: actions/upload-artifact@v4
+        with:
+          name: creusot-proof-manifest
+          path: target/bank-account-creusot.json
+          if-no-files-found: warn

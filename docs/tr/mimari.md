@@ -1,6 +1,6 @@
 [English Architecture](https://github.com/Veba-n/rattle-contracts/blob/main/docs/architecture.md) · [Türkçe Dokümantasyon Merkezi](https://github.com/Veba-n/rattle-contracts/blob/main/docs/tr/README.md)
 
-# İç Mimari ve Teknik Tasarım (`v0.5.0`)
+# İç Mimari ve Teknik Tasarım (`v0.6.0`)
 
 Bu belge, `rattle-contracts` çalışma alanının 6 crate'li katmanlı mimarisini, proc-macro ve Mod A `#[cfg(kani)]` kod indirgeme (lowering) mekanizmasını, çalışma zamanı ihlal hattını, `rattle-ir` deterministik ara gösterimini (`ProofStatus`, FNV-1a, `diff`, `BoundaryMap`), `proptest`/`kani` kod üretimini, geçişli kanıt önbellekli `verify` boru hattını, güvenlik sınırlarını ve nightly `rattle-lint` HIR/Ty tamamlayıcısını ayrıntılandırır.
 
@@ -146,13 +146,13 @@ Dört JSON/IR yapısı sürüm `1` sözleşmesine tabidir:
 3. **Derinlik ve tanımlayıcı korumaları:** AST ifade yürüyüşü `MAX_DEPTH = 64`, tip çözümlemesi `MAX_TYPE_DEPTH = 16` sınırına tabidir; üretilen fonksiyon isimleri `sanitize_ident` ile Rust anahtar kelimelerinden ve geçersiz karakterlerden arındırılır.
 4. **Güvenli atlama:** `async fn`, `unsafe fn` veya uygun yapıcısı bulunamayan metotlar `// SKIPPED ...` yorumuyla atlanır.
 
-### `verify` Çalıştırıcısı ve Geçişli FNV-1a Kanıt Önbelleği
+### `verify` Çalıştırıcısı, Tümdengelimli Arka Uçlar ve Geçişli FNV-1a Kanıt Önbelleği
 
-`cargo rattle-contracts verify` dört aşamalı bir doğrulama boru hattı işletir:
-1. **Koşum üretimi ve kapsam:** Crate'i tarar, `#[cfg(kani)]` koşumlarını `[verify].harness_path` dosyasına yazar (`--include-private`, `--arbitrary`, `--type-binding` bayraklarını uygular) ve üretilemeyen öğeleri `skipped` olarak kaydeder.
-2. **Geçişli FNV-1a önbellek anahtarı:** Öğenin kendi sözleşmeleri ile `body_hash` değerini, çözümlenen çağrılan işlevlerin (transitive callees) sözleşme/gövde özetlerini ve etkin doğrulama ayarlarını (`backend`, `unwind`, `arbitrary`, `type_bindings`) birleştiren 64-bit FNV-1a önbellek anahtarı hesaplar. `--no-cache` verilmedikçe `[verify].cache_path` içindeki eşleşmeler Kani'yi tekrar çalıştırmadan önbellekten okunur.
-3. **Kani yürütme ve sınıflandırma:** `cargo kani` (veya `[verify].kani_bin`) aracını isteğe bağlı `--unwind` / `--timeout-secs` sınırlarıyla çalıştırır ve sonucu `ProofStatus` değerine eşler (`proved`, `bounded_proved`, `counterexample`, `vacuous`, `inconclusive`, `skipped`).
-4. **Manifest ve kapı zorunluluğu:** Güncel `ProofInfo` / özet sayaçlarını `--manifest` dosyasına yazar ve `--require-proved` kapısını uygular (`check --require-proved [--allow-bounded]` aynı kapıyı önceden üretilmiş manifestler üzerinde çalıştırır).
+`cargo rattle-contracts verify`, `VerifierBackend` (`kani`, `creusot`, `flux`, `verus`) üzerinden dört aşamalı bir doğrulama boru hattı işletir:
+1. **Koşum / modül üretimi ve kapsam:** Crate'i tarar, `#[cfg(kani)]` koşumlarını `[verify].harness_path` dosyasına (veya `verus` kod üretimiyle bağımsız `verus! { ... }` modüllerine) yazar; desteklenmeyen alt küme öğelerini (`flux` için `old(...)` dışı skaler/dilim alt kümesi, `verus` için `external_body`/`admit()` eklemeden atlanan gövdeler) `skipped` olarak kaydeder.
+2. **Makro feature kapısı ve kaçış denetimi:** `rattle-macros`, `#[cfg(feature = "creusot"|"flux"|"kani-contracts")]` için `#[allow(unknown_lints, unexpected_cfgs)]` ile `#[cfg_attr(...)]` üretir (`creusot`: struct'larda `impl Invariant` + `result`/`old(...)`; `kani-contracts` Mod B: `-Zfunction-contracts`, `(*result)` ve `#[kani::modifies]` notu). `audit_no_proof_escapes` ise `trusted`, `admit()`, `external_body`, `assume(false)` ve `ensures(true)` kaçışlarını engeller.
+3. **Geçişli FNV-1a önbellek anahtarı:** Öğenin kendi sözleşmeleri ile `body_hash` değerini, çözümlenen çağrılan işlevlerin (transitive callees) sözleşme/gövde özetlerini ve etkin doğrulama ayarlarını (`backend`, `unwind`, `arbitrary`, `type_bindings`) birleştiren 64-bit FNV-1a önbellek anahtarı hesaplar. `--no-cache` verilmedikçe `[verify].cache_path` içindeki eşleşmeler arka ucu tekrar çalıştırmadan önbellekten okunur.
+4. **Yürütme, sınıflandırma ve kapı zorunluluğu:** Seçilen arka ucu çalıştırır ve sonucu `ProofStatus` değerine eşler (`proved`: `kani` sınırsız veya `creusot`/`flux`/`verus` `backend` etiketiyle; `bounded_proved`: açık `--unwind` ile Kani; `counterexample`, `vacuous`, `inconclusive`, `skipped`). Güncel `ProofInfo` / özet sayaçlarını `--manifest` dosyasına yazar ve `--require-proved` kapısını uygular.
 
 ---
 

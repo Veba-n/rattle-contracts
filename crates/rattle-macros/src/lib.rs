@@ -1,6 +1,7 @@
 use proc_macro::TokenStream;
 use syn::parse_macro_input;
 
+mod flux_lower;
 mod lower;
 mod parse;
 

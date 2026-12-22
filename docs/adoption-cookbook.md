@@ -1,6 +1,6 @@
 # Adoption Cookbook
 
-Copy-pasteable recipes for adopting `rattle-contracts` (`0.5.0`) in greenfield libraries, 50k-LOC legacy repositories, multi-crate workspaces, `#![no_std]` firmware, `async`/`unsafe` code, property & formal Kani verification (`verify`), and GitHub Actions CI.
+Copy-pasteable recipes for adopting `rattle-contracts` (`0.6.0`) in greenfield libraries, 50k-LOC legacy repositories, multi-crate workspaces, `#![no_std]` firmware, `async`/`unsafe` code, property & formal Kani verification (`verify`), and GitHub Actions CI.
 
 ---
 
@@ -15,7 +15,7 @@ edition = "2021"
 rust-version = "1.71"
 
 [dependencies]
-rattle-contracts = "0.5.0"
+rattle-contracts = "0.6.0"
 ```
 
 ```rust
@@ -134,7 +134,7 @@ cargo rattle-contracts baseline --update
 
 ```toml
 [dependencies]
-rattle-contracts = { version = "0.5.0", default-features = false, features = [
+rattle-contracts = { version = "0.6.0", default-features = false, features = [
   "runtime-checks",
   "audit-only",
   "custom-handler",
@@ -177,7 +177,7 @@ Targets with native `target_has_atomic = "ptr"` can use `custom-handler` without
 
 ```toml
 [dependencies]
-rattle-contracts = { version = "0.5.0", default-features = false, features = [
+rattle-contracts = { version = "0.6.0", default-features = false, features = [
   "runtime-checks-debug",
   "custom-handler",
   "tracing",
@@ -412,10 +412,15 @@ jobs:
 
 ---
 
-## 8. Cross-Platform Tips (Windows & macOS) & `v0.5.0` Notes
+## 8. Cross-Platform Tips (Windows & macOS) & `v0.5.0` / `v0.6.0` Notes
 
 - **Windows & macOS path normalization:** `cargo-rattle-contracts` strips canonicalized and Windows verbatim (`\\?\`) prefixes, converts `\` to `/`, and runs `git -C <root> -c core.quotepath=false diff --name-only --relative ...` so `rattle-baseline.json`, `contracts-manifest.json`, and `--changed-since` work identically across Linux, macOS, and Windows.
 - **SARIF redirection on Windows PowerShell:** Prefer `cargo rattle-contracts check --format sarif | Out-File -Encoding utf8 target/rattle.sarif` (or run under `shell: bash` in GitHub Actions) so BOM/UTF-16 encoding issues do not break `upload-sarif@v3`.
 - **`v0.5.0` highlights:**
   - Mode A `#[cfg(kani)]` lowering (`kani` feature) maps `requires` -> `kani::assume`, `ensures`/`invariant`/`loop_invariant` -> `kani::assert`, and emits `kani::cover!("rattle_post_reachable")` to catch vacuous contracts.
   - `cargo rattle-contracts verify` executes Kani harnesses, caches proofs with a transitive FNV-1a key, records `ProofStatus` in `contracts-manifest.json`, and enforces `--require-proved` (with `check --require-proved [--allow-bounded]` and blocking CI via `.github/workflows/kani.yml`).
+- **`v0.6.0` highlights (deductive & refinement bridges):**
+  - `VerifierBackend` generalizes `verify --backend <kani|creusot|flux|verus>` (`--verifier-bin` / `[verify].verifier_bin`), reusing `ProofStatus::Proved` (`backend: "creusot"|"flux"|"verus"`) vs. `BoundedProved` (Kani `--unwind`).
+  - Feature flags `creusot` (`impl Invariant` on structs + `result`/`old(...)`), `flux` (non-`old` scalar/slice `.len()` refinement subset; unsupported items marked `skipped`), and Mode B `kani-contracts` (`-Zfunction-contracts`, `(*__rattle_res)`, `#[kani::modifies]` note) emit `#[cfg_attr(...)]` with `#[allow(unknown_lints, unexpected_cfgs)]`.
+  - Standalone `cargo rattle-contracts verus -o tests/rattle_verus.rs` emits `verus! { ... }` with `old(self).field` and `==>` (skipping unavailable/unsupported bodies without `external_body`/`admit()`), and `audit_no_proof_escapes` blocks proof escape hatches.
+  - Dedicated workflows `.github/workflows/{creusot,flux,verus}.yml` start advisory (`continue-on-error: true`) until pinned upstream verifier toolchains pass CI.

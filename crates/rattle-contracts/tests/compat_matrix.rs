@@ -420,3 +420,90 @@ fn kani_feature_dual_lowering_compiles_and_passes_under_not_kani() {
     assert_eq!(c.advance(6), 10);
     assert_eq!(count_to(5), 5);
 }
+
+#[cfg(any(
+    feature = "creusot",
+    feature = "flux",
+    feature = "kani",
+    feature = "kani-contracts"
+))]
+#[test]
+fn formal_verifier_bridges_compile_and_run_identically_with_cfgs_false() {
+    // 1. Sound Flux refinement subset: pure scalar integer fn.
+    #[rattle_contracts::requires(x > 0)]
+    #[rattle_contracts::ensures(ret >= x + 1)]
+    fn bump(x: i32) -> i32 {
+        x + 1
+    }
+
+    // 2. Sound Flux refinement subset: slice `.len()` + multi-param dependent refinement.
+    #[rattle_contracts::requires(xs.len() > 0 && idx < xs.len())]
+    #[rattle_contracts::ensures(ret < xs.len())]
+    fn checked_idx(xs: &[i32], idx: usize) -> usize {
+        let _ = xs[idx];
+        idx
+    }
+
+    // 3. Non-refinement fn with `old(...)` and `ret`: Flux skips `flux_rs::sig`,
+    // while Creusot and Mode B Kani emit their attributes cleanly.
+    #[rattle_contracts::requires(*val >= 0 && delta > 0)]
+    #[rattle_contracts::ensures(*val == old(*val) + delta)]
+    #[rattle_contracts::ensures(ret == *val)]
+    fn add_in_place(val: &mut i32, delta: i32) -> i32 {
+        *val += delta;
+        *val
+    }
+
+    // 4. `#[invariant]` on struct + `#[invariant]` on impl (Creusot `impl Invariant` gated).
+    #[rattle_contracts::invariant(self.lo <= self.hi)]
+    struct Bounds {
+        lo: i32,
+        hi: i32,
+    }
+
+    #[rattle_contracts::invariant]
+    impl Bounds {
+        #[rattle_contracts::requires(lo <= hi)]
+        fn new(lo: i32, hi: i32) -> Self {
+            Self { lo, hi }
+        }
+
+        #[rattle_contracts::requires(delta >= 0)]
+        #[rattle_contracts::ensures(self.hi == old(self.hi) + delta)]
+        #[rattle_contracts::ensures(ret == self.hi - self.lo)]
+        fn widen(&mut self, delta: i32) -> i32 {
+            self.hi += delta;
+            self.hi - self.lo
+        }
+    }
+
+    // 5. Loop invariant + elided-lifetime return (Mode B Kani skips `&#ret_ty` on `&str`).
+    #[rattle_contracts::requires(n > 0)]
+    #[rattle_contracts::ensures(ret == n)]
+    fn sum_steps(n: u32) -> u32 {
+        let mut i = 0u32;
+        #[rattle_contracts::loop_invariant(i <= n)]
+        while i < n {
+            i += 1;
+        }
+        i
+    }
+
+    #[rattle_contracts::requires(!s.is_empty())]
+    #[rattle_contracts::ensures(!ret.is_empty())]
+    fn non_empty_echo(s: &str) -> &str {
+        s
+    }
+
+    assert_eq!(bump(5), 6);
+    assert_eq!(checked_idx(&[10, 20, 30], 1), 1);
+
+    let mut v = 10;
+    assert_eq!(add_in_place(&mut v, 5), 15);
+    assert_eq!(v, 15);
+
+    let mut b = Bounds::new(2, 5);
+    assert_eq!(b.widen(3), 6);
+    assert_eq!(sum_steps(4), 4);
+    assert_eq!(non_empty_echo("ok"), "ok");
+}

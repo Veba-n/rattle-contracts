@@ -13,7 +13,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [package.metadata.docs.rs]
-features = ["std", "runtime-checks-debug", "custom-handler", "log", "tracing", "defmt", "portable-atomic", "kani"]
+features = ["std", "runtime-checks-debug", "custom-handler", "log", "tracing", "defmt", "portable-atomic", "kani", "creusot", "flux", "kani-contracts"]
 
 [features]
 default = ["std", "runtime-checks-debug"]
@@ -31,6 +31,12 @@ portable-atomic = ["rattle-core/portable-atomic"]
 core-contracts = ["rattle-macros/core-contracts"]
 # Emits dual `#[cfg(kani)]` verification hooks alongside standard runtime checks.
 kani = ["rattle-macros/kani"]
+# Emits `#[cfg_attr(creusot, ...)]` formal verification hooks for Creusot.
+creusot = ["rattle-macros/creusot"]
+# Emits `#[cfg_attr(flux, ::flux_rs::sig(...))]` for the sound refinement subset.
+flux = ["rattle-macros/flux"]
+# Emits Mode B `#[cfg_attr(kani, kani::{requires,ensures})]` function attributes.
+kani-contracts = ["rattle-macros/kani-contracts"]
 
 [dependencies]
 rattle-core.workspace = true

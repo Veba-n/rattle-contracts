@@ -1,6 +1,6 @@
 # Architecture & Internals
 
-Technical reference for the `rattle-contracts` (`0.5.0`) workspace: crate layering, proc-macro & Mode A `#[cfg(kani)]` lowering, `rattle-ir` canonical data model (`ProofStatus`, FNV-1a, `diff`, `BoundaryMap`), static scanner/codegen/`verify` pipelines with transitive proof caching, security invariants, and the nightly `rattle-lint` HIR/Ty companion.
+Technical reference for the `rattle-contracts` (`0.6.0`) workspace: crate layering, proc-macro & Mode A `#[cfg(kani)]` lowering, `rattle-ir` canonical data model (`ProofStatus`, FNV-1a, `diff`, `BoundaryMap`), static scanner/codegen/`verify` pipelines with transitive proof caching, security invariants, and the nightly `rattle-lint` HIR/Ty companion.
 
 ---
 
@@ -201,13 +201,13 @@ Only changed `.rs` files matching `[paths]` are rescanned.
 - **`check_invariant` dependency guard:** `manifest_allows_rattle_invariant` checks `<workspace_root>/Cargo.toml` `[dependencies]`, `[dev-dependencies]`, and `[target.*.dependencies]` for `rattle-contracts`. If present, emits `::rattle_contracts::Invariant::check_invariant(&__self)`; if absent (e.g., pure `external_contract_attrs` crates), emits a `// NOTE: skipped ...` comment instead of broken code.
 - **Explicit skips:** `async fn`, `unsafe fn`, unsupported parameter types (without `--arbitrary`), and methods without a matching public constructor emit `// SKIPPED ...` comments and increment the `Skipped:` header count.
 
-### 4.5 `verify` Runner & Transitive FNV-1a Proof Cache
+### 4.5 `verify` Runner, Deductive Backends & Transitive FNV-1a Proof Cache
 
-`cargo rattle-contracts verify` orchestrates formal verification in four stages:
-1. **Harness generation & scoping:** Scans the crate, generates `#[cfg(kani)]` harnesses to `[verify].harness_path` (respecting `--include-private`, `--arbitrary`, and `--type-binding`), and records `skipped` items when no harness can be emitted.
-2. **Transitive FNV-1a cache key:** Computes a deterministic 64-bit FNV-1a key per item covering the item's own contracts and `body_hash`, the transitive closure of resolved callees' contracts/`body_hash`es, and active verification options (`backend`, `unwind`, `arbitrary`, `type_bindings`). Unless `--no-cache` is passed, cache hits in `[verify].cache_path` restore prior `ProofStatus` without re-invoking Kani.
-3. **Kani execution & classification:** Invokes `cargo kani` (or `[verify].kani_bin`) with optional `--unwind` / `--timeout-secs` and classifies outcomes into `ProofStatus`: `proved` (unbounded pass + reachable `rattle_post_reachable` cover), `bounded_proved` (pass under explicit unwind), `counterexample`, `vacuous` (unreachable cover probe), `inconclusive`, or `skipped`.
-4. **Manifest update & proof gate:** Writes updated `ProofInfo` and summary counts to `--manifest` (when specified) and enforces `--require-proved` (`check --require-proved [--allow-bounded]` applies the same gate over precomputed manifests).
+`cargo rattle-contracts verify` orchestrates formal verification across `VerifierBackend` (`kani`, `creusot`, `flux`, `verus`) in four stages:
+1. **Harness / module generation & scoping:** Scans the crate, generates `#[cfg(kani)]` harnesses to `[verify].harness_path` (or standalone `verus! { ... }` modules via `verus` codegen), respects `--include-private`, `--arbitrary`, and `--type-binding`, and records `skipped` items when an item falls outside the backend's supported subset (`flux` non-`old` scalar/slice subset; `verus` unsupported/unavailable bodies without `external_body`/`admit()`).
+2. **Macro feature gating & anti-escape-hatch audit:** `rattle-macros` gates `#[cfg(feature = "creusot"|"flux"|"kani-contracts")]` via `#[cfg_attr(...)]` with `#[allow(unknown_lints, unexpected_cfgs)]` (`creusot` emits `impl Invariant` on structs + `result`/`old(...)`; `kani-contracts` Mode B targets `-Zfunction-contracts` with `(*result)` and notes `#[kani::modifies]`). `audit_no_proof_escapes` rejects `trusted`, `admit()`, `external_body`, `assume(false)`, and `ensures(true)`.
+3. **Transitive FNV-1a cache key:** Computes a deterministic 64-bit FNV-1a key per item covering the item's own contracts and `body_hash`, the transitive closure of resolved callees' contracts/`body_hash`es, and active verification options (`backend`, `unwind`, `arbitrary`, `type_bindings`). Unless `--no-cache` is passed, cache hits in `[verify].cache_path` restore prior `ProofStatus` without re-invoking the backend.
+4. **Execution, classification & proof gate:** Invokes the selected backend and classifies outcomes into `ProofStatus`: `proved` (reused across `kani` unbounded, `creusot`, `flux`, and `verus` with `backend` metadata), `bounded_proved` (`kani` pass under explicit `--unwind`), `counterexample`, `vacuous` (unreachable cover probe), `inconclusive`, or `skipped`. Writes updated `ProofInfo` and summary counts to `--manifest` and enforces `--require-proved` (`check --require-proved [--allow-bounded]` applies the same gate over precomputed manifests).
 
 ---
 

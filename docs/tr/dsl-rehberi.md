@@ -2,7 +2,7 @@
 
 # DSL, Yapılandırma (`rattle.toml`) ve CLI Başvuru Rehberi
 
-`rattle-contracts` (`v0.5.0`) için tüm proc-macro özniteliklerinin, ifade operatörlerinin, Mod A `#[cfg(kani)]` biçimsel doğrulama indirgemesinin, saflık/anti-gaming kurallarının, `rattle.toml` (`[policy]`, `[ratchet]`, `[paths]`, `[verify]`) / `ProofStatus` / `rattle-baseline.json` şemalarının ve `cargo rattle-contracts` CLI alt komutlarının eksiksiz başvuru kaynağı.
+`rattle-contracts` (`v0.6.0`) için tüm proc-macro özniteliklerinin, ifade operatörlerinin, Mod A `#[cfg(kani)]` biçimsel doğrulama indirgemesinin, saflık/anti-gaming kurallarının, `rattle.toml` (`[policy]`, `[ratchet]`, `[paths]`, `[verify]`) / `ProofStatus` / `rattle-baseline.json` şemalarının ve `cargo rattle-contracts` CLI alt komutlarının eksiksiz başvuru kaynağı.
 
 ---
 
@@ -307,8 +307,15 @@ Manifest sözleşmelerinden çalıştırılabilir `proptest` testleri veya `#[cf
 - `--type-binding <PARAM=TYPE>` — genel (generic) tip parametresini somut bir türe bağlar (tekrarlanabilir, ör. `--type-binding T=u32`)
 - `-o, --output <PATH>` — standart çıktı yerine üretilen Rust kodunu dosyaya yazar
 
+#### `verus` (`v0.6.0`)
+Desteklenen saf/güvenli sözleşmeli öğeler için `use vstd::prelude::*;` ve `verus! { ... }` modülü üretir (`old(self).field`, `ret` -> `result`, `implies` -> `==>`, `#[spec_fn]` yardımcıları). Gövdesi erişilemeyen veya desteklenmeyen öğeler `external_body`/`admit()` eklenmeden `skipped` işaretlenir.
+- `--include-private`, `--arbitrary`, `--type-binding <PARAM=TYPE>`, `-o, --output <PATH>`
+
+#### `verify` (`v0.6.0` arka uçları)
+`--backend <kani|creusot|flux|verus>` ve `--verifier-bin <PATH>` (`--kani-bin` korunur) ile `VerifierBackend` çalıştırır; `rattle.toml` içinde `[verify].verifier_bin` desteklenir. `creusot`/`flux`/`verus` `ProofStatus::Proved` kullanır (`BoundedProved` yalnızca `--unwind` ile Kani içindir) ve `audit_no_proof_escapes` kaçış kapılarını (`trusted`, `admit()`, `external_body`, `assume(false)`, `proof_assert!(false)`, `ensures(true)`) engeller.
+
 #### `doctor`
-Yerel `rustc`, `rustup` nightly (`rustc-dev`), `cargo-kani`, `rattle.toml`, `rattle-baseline.json` ve `proptest` dev-bağımlılık durumunu kontrol eder.
+Yerel `rustc`, `rustup` nightly (`rustc-dev`), `cargo-kani`, `cargo-creusot`, `cargo-flux`, `rustc-flux`, `verus`, `rattle.toml`, `rattle-baseline.json` ve `proptest` dev-bağımlılık durumunu kontrol eder.
 - `--root <PATH>` (varsayılan `.`)
 
 ### Çıkış Kodları

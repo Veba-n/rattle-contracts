@@ -1,0 +1,33 @@
+name: Verus Verification (Advisory)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  verus:
+    runs-on: ubuntu-24.04
+    # Advisory until Verus CI is verified green on a pinned release archive.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Download and install Verus release archive
+        run: |
+          VERUS_URL=$(curl -sL https://api.github.com/repos/verus-lang/verus/releases/latest | python3 -c "import sys, json; assets=json.load(sys.stdin)['assets']; print(next(a['browser_download_url'] for a in assets if a['name'].endswith('verus-x86-linux.zip')))")
+          curl -sL "$VERUS_URL" -o /tmp/verus-x86-linux.zip
+          unzip -q /tmp/verus-x86-linux.zip -d /tmp/verus
+          echo "/tmp/verus/verus-x86-linux" >> "$GITHUB_PATH"
+      - name: Build cargo-rattle-contracts
+        run: cargo build -p cargo-rattle-contracts
+      - name: Run Verus standalone codegen
+        run: cargo run -p cargo-rattle-contracts -- verus --root examples/bank_account -o target/bank-account-verus.rs
+      - name: Run rattle-contracts Verus verification bridge
+        run: cargo run -p cargo-rattle-contracts -- verify --root examples/bank_account --backend verus --manifest target/bank-account-verus.json --format text
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verus-proof-manifest
+          path: target/bank-account-verus.json
+          if-no-files-found: warn

@@ -2,7 +2,7 @@
 
 # `rattle-contracts` Türkçe Dokümantasyon Merkezi
 
-`rattle-contracts` (`v0.5.0`), stabil Rust projelerinde (`1.71+`) çalışma zamanı sözleşme kontrolleri, statik politika denetimi, aşamalı geçiş (ratchet), otomatik özellik testi üretimi ve Kani sınırlı model denetimi (`verify` + `ProofStatus`) sunan bir **Hibrit Design-by-Contract ve Biçimsel Doğrulama Köprüsü**dür.
+`rattle-contracts` (`v0.6.0`), stabil Rust projelerinde (`1.71+`) çalışma zamanı sözleşme kontrolleri, statik politika denetimi, aşamalı geçiş (ratchet), otomatik özellik testi üretimi ve Kani sınırlı model denetimi (`verify` + `ProofStatus`) sunan bir **Hibrit Design-by-Contract ve Biçimsel Doğrulama Köprüsü**dür.
 
 > **Not:** Bu proje Anthropic'in Rattle (`anthropics/rattle`) projesinden esinlenmiş bağımsız bir topluluk projesidir; Anthropic ile bağlantılı değildir ve Anthropic tarafından onaylanmamıştır.
 
@@ -43,9 +43,9 @@ Hedefinize göre aşağıdaki okuma yolunu izleyebilirsiniz:
 - [Examples Walkthrough](https://github.com/Veba-n/rattle-contracts/blob/main/docs/examples-walkthrough.md)
 - [Ecosystem & Migration](https://github.com/Veba-n/rattle-contracts/blob/main/docs/ecosystem-and-migration.md)
 
-## `v0.5.0` Doğrulama Matrisi Özeti
+## `v0.6.0` Doğrulama Matrisi Özeti
 
-- **Hibrit katmanlar:** Çalışma zamanı (`runtime-checks-debug` / `runtime-checks`), statik politika (`check`), özellik tabanlı test (`proptest`) ve Kani CBMC sınırlı model denetimi (`kani` feature + `verify` + `--require-proved`, [`.github/workflows/kani.yml`](https://github.com/Veba-n/rattle-contracts/blob/main/.github/workflows/kani.yml)).
+- **Hibrit katmanlar:** Çalışma zamanı (`runtime-checks-debug` / `runtime-checks`), statik politika (`check`), özellik tabanlı test (`proptest`), Kani CBMC sınırlı model denetimi (`kani` Mod A / `kani-contracts` Mod B + `verify` + `--require-proved`, [`.github/workflows/kani.yml`](https://github.com/Veba-n/rattle-contracts/blob/main/.github/workflows/kani.yml)) ve `v0.6.0` tümdengelimli/inceltme köprüleri (`creusot`, `flux`, `verus`; advisory CI: `continue-on-error: true`).
 - **Platformlar:** Linux, macOS, Windows.
 - **Derleyiciler ve MSRV:** Kütüphaneler `rustc 1.71+` (Edition 2021; `defmt` için `1.81+`), CLI `rustc 1.88+` (Edition 2024), `core-contracts` ve `rattle-lint` nightly.
 - **Hedef mimariler:** `thumbv6m-none-eabi`, `thumbv7em-none-eabihf`, `wasm32-unknown-unknown`.

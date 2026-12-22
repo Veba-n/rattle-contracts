@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use proc_macro2::{Delimiter, Group, Spacing, TokenStream, TokenTree};
 use quote::quote;
@@ -2374,6 +2374,722 @@ impl VisitMut for RetRenamer {
 #[allow(dead_code)]
 fn _keep_visit_trait<T: Visit<'static>>() {}
 
+/// Generates a standalone Verus (`verus! { ... }`) proof module from a `ContractManifest`.
+#[allow(dead_code)]
+pub fn generate_verus_module(
+    manifest: &ContractManifest,
+    crate_name: &str,
+    include_private: bool,
+) -> Result<GeneratedSuite, String> {
+    generate_verus_module_with_options(
+        manifest,
+        crate_name,
+        include_private,
+        &CodegenOptions::default(),
+    )
+}
+
+/// Generates a standalone Verus (`verus! { ... }`) proof module with configurable options.
+pub fn generate_verus_module_with_options(
+    manifest: &ContractManifest,
+    crate_name: &str,
+    include_private: bool,
+    opts: &CodegenOptions,
+) -> Result<GeneratedSuite, String> {
+    let crate_ident = ensure_resolved_crate_name(crate_name)?;
+    let mut file_cache: BTreeMap<PathBuf, Option<syn::File>> = BTreeMap::new();
+    let mut spec_fns_code = String::new();
+    let mut emitted_spec_fns = BTreeSet::new();
+
+    for item in &manifest.items {
+        if !matches!(item.kind, ItemKind::Fn | ItemKind::Method) {
+            continue;
+        }
+        let full_path = resolve_manifest_source_path(&manifest.workspace_root, &item.file);
+        if let std::collections::btree_map::Entry::Vacant(entry) = file_cache.entry(full_path) {
+            let parsed = read_to_string_bounded(entry.key(), MAX_SOURCE_BYTES)
+                .ok()
+                .and_then(|src| syn::parse_file(&src).ok());
+            if let Some(ref ast) = parsed {
+                collect_verus_spec_fns(ast, &mut emitted_spec_fns, &mut spec_fns_code);
+            }
+            entry.insert(parsed);
+        }
+    }
+
+    let mut body = String::new();
+    let mut skipped_notes = Vec::new();
+    let mut used_names = BTreeSet::new();
+    let mut generated = 0usize;
+    let mut skipped = 0usize;
+    let mut harnesses = Vec::new();
+
+    for item in &manifest.items {
+        if !matches!(item.kind, ItemKind::Fn | ItemKind::Method)
+            || item.status != ContractStatus::Contracted
+        {
+            continue;
+        }
+        if !include_private && item.visibility != Visibility::Pub {
+            continue;
+        }
+
+        if let Some(reason) = verus_item_skip_reason(item, opts) {
+            skipped += 1;
+            skipped_notes.push(format!("// SKIPPED `{}`: {reason}", item.id));
+            harnesses.push(GeneratedHarness {
+                item_id: item.id.clone(),
+                harness_name: None,
+                skip_reason: Some(reason),
+                invariant_checked: false,
+                ctor_item_id: None,
+            });
+            continue;
+        }
+
+        let full_path = resolve_manifest_source_path(&manifest.workspace_root, &item.file);
+        let parsed_file = file_cache.entry(full_path.clone()).or_insert_with(|| {
+            read_to_string_bounded(&full_path, MAX_SOURCE_BYTES)
+                .ok()
+                .and_then(|src| syn::parse_file(&src).ok())
+        });
+
+        let fn_name = item.id.rsplit("::").next().unwrap_or(&item.id);
+        let Some(item_fn) = parsed_file
+            .as_ref()
+            .and_then(|ast| find_item_fn_in_file(ast, fn_name, item.line))
+        else {
+            let reason = "body unavailable or unsupported in standalone Verus lowering".to_owned();
+            skipped += 1;
+            skipped_notes.push(format!("// SKIPPED `{}`: {reason}", item.id));
+            harnesses.push(GeneratedHarness {
+                item_id: item.id.clone(),
+                harness_name: None,
+                skip_reason: Some(reason),
+                invariant_checked: false,
+                ctor_item_id: None,
+            });
+            continue;
+        };
+
+        if !is_verus_pure_block(&item_fn.block) {
+            let reason = "body unavailable or unsupported in standalone Verus lowering".to_owned();
+            skipped += 1;
+            skipped_notes.push(format!("// SKIPPED `{}`: {reason}", item.id));
+            harnesses.push(GeneratedHarness {
+                item_id: item.id.clone(),
+                harness_name: None,
+                skip_reason: Some(reason),
+                invariant_checked: false,
+                ctor_item_id: None,
+            });
+            continue;
+        }
+
+        let mut req_clauses = Vec::with_capacity(item.requires.len());
+        let mut ens_clauses = Vec::with_capacity(item.ensures.len());
+        let mut clause_err = None;
+        for req in &item.requires {
+            match lower_verus_contract_expr(req) {
+                Ok(c) => req_clauses.push(c),
+                Err(e) => {
+                    clause_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if clause_err.is_none() {
+            for ens in &item.ensures {
+                match lower_verus_contract_expr(ens) {
+                    Ok(c) => ens_clauses.push(c),
+                    Err(e) => {
+                        clause_err = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(err) = clause_err {
+            let reason = format!("unsupported Verus contract expression ({err})");
+            skipped += 1;
+            skipped_notes.push(format!("// SKIPPED `{}`: {reason}", item.id));
+            harnesses.push(GeneratedHarness {
+                item_id: item.id.clone(),
+                harness_name: None,
+                skip_reason: Some(reason),
+                invariant_checked: false,
+                ctor_item_id: None,
+            });
+            continue;
+        }
+
+        let verus_fn_name = unique_name(&sanitize_ident(fn_name), &mut used_names);
+        let params: Vec<String> = item
+            .inputs
+            .iter()
+            .map(|p| {
+                let bound_ty = substitute_type_params(&p.ty, &opts.type_bindings);
+                format!("{}: {bound_ty}", p.name)
+            })
+            .collect();
+        let ret_sig = if item.output_ty.trim().is_empty() || item.output_ty.trim() == "()" {
+            String::new()
+        } else {
+            let bound_ret = substitute_type_params(&item.output_ty, &opts.type_bindings);
+            format!(" -> (result: {bound_ret})")
+        };
+
+        let vis_prefix = if item.visibility == Visibility::Pub {
+            "pub "
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            body,
+            "    {vis_prefix}fn {verus_fn_name}({}){ret_sig}",
+            params.join(", ")
+        );
+        if !req_clauses.is_empty() {
+            let _ = writeln!(body, "        requires");
+            for req in &req_clauses {
+                let _ = writeln!(body, "            {req},");
+            }
+        }
+        if !ens_clauses.is_empty() {
+            let _ = writeln!(body, "        ensures");
+            for ens in &ens_clauses {
+                let _ = writeln!(body, "            {ens},");
+            }
+        }
+        let block = &item_fn.block;
+        let block_str = quote!(#block).to_string();
+        let _ = writeln!(body, "    {block_str}");
+        body.push('\n');
+
+        generated += 1;
+        harnesses.push(GeneratedHarness {
+            item_id: item.id.clone(),
+            harness_name: Some(verus_fn_name),
+            skip_reason: None,
+            invariant_checked: false,
+            ctor_item_id: None,
+        });
+    }
+
+    let mut code = String::new();
+    let _ = writeln!(
+        code,
+        "// Auto-generated by `cargo rattle-contracts verus`. DO NOT EDIT."
+    );
+    let _ = writeln!(code, "// Source crate: `{crate_ident}`");
+    let _ = writeln!(code, "use vstd::prelude::*;\n");
+    if !skipped_notes.is_empty() {
+        for note in &skipped_notes {
+            let _ = writeln!(code, "{note}");
+        }
+        code.push('\n');
+    }
+    let _ = writeln!(code, "verus! {{\n");
+    if !spec_fns_code.is_empty() {
+        code.push_str(&spec_fns_code);
+    }
+    code.push_str(&body);
+    let _ = writeln!(code, "}} // verus!");
+
+    Ok(GeneratedSuite {
+        code,
+        generated,
+        skipped,
+        harnesses,
+    })
+}
+
+fn resolve_manifest_source_path(workspace_root: &str, file: &str) -> PathBuf {
+    let p = Path::new(file);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        Path::new(workspace_root).join(p)
+    }
+}
+
+fn collect_verus_spec_fns(ast: &syn::File, emitted: &mut BTreeSet<String>, out: &mut String) {
+    for item in &ast.items {
+        let syn::Item::Fn(item_fn) = item else {
+            continue;
+        };
+        if !has_spec_fn_attr(&item_fn.attrs) {
+            continue;
+        }
+        let name = item_fn.sig.ident.to_string();
+        if !emitted.insert(name.clone()) {
+            continue;
+        }
+        if item_fn.sig.asyncness.is_some()
+            || item_fn.sig.unsafety.is_some()
+            || !item_fn.sig.generics.params.is_empty()
+        {
+            continue;
+        }
+        if !is_verus_pure_block(&item_fn.block) {
+            continue;
+        }
+        let mut params = Vec::new();
+        let mut supported = true;
+        for arg in &item_fn.sig.inputs {
+            match arg {
+                syn::FnArg::Typed(pat_ty) => {
+                    if !is_verus_supported_type(&pat_ty.ty, 0) {
+                        supported = false;
+                        break;
+                    }
+                    let pat = &pat_ty.pat;
+                    let ty = &pat_ty.ty;
+                    params.push(quote!(#pat: #ty).to_string());
+                }
+                syn::FnArg::Receiver(_) => {
+                    supported = false;
+                    break;
+                }
+            }
+        }
+        let ret_str = match &item_fn.sig.output {
+            syn::ReturnType::Default => String::new(),
+            syn::ReturnType::Type(_, ty) => {
+                if !is_verus_supported_type(ty, 0) {
+                    supported = false;
+                }
+                format!(" -> {}", quote!(#ty))
+            }
+        };
+        if !supported {
+            continue;
+        }
+        let vis = match item_fn.vis {
+            syn::Visibility::Public(_) => "pub ",
+            _ => "",
+        };
+        let block = &item_fn.block;
+        let _ = writeln!(
+            out,
+            "    {vis}open spec fn {name}({}){ret_str} {}",
+            params.join(", "),
+            quote!(#block)
+        );
+        out.push('\n');
+    }
+}
+
+fn has_spec_fn_attr(attrs: &[syn::Attribute]) -> bool {
+    for attr in attrs {
+        if attr.path().is_ident("spec_fn") {
+            return true;
+        }
+        if let Some(last) = attr.path().segments.last()
+            && last.ident == "spec_fn"
+        {
+            return true;
+        }
+        if attr.path().is_ident("cfg_attr") {
+            let tokens = quote!(#attr).to_string();
+            if tokens.contains("spec_fn") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_item_fn_in_file<'a>(
+    ast: &'a syn::File,
+    fn_name: &str,
+    _target_line: usize,
+) -> Option<&'a syn::ItemFn> {
+    for item in &ast.items {
+        if let syn::Item::Fn(item_fn) = item
+            && item_fn.sig.ident == fn_name
+        {
+            return Some(item_fn);
+        }
+    }
+    None
+}
+
+fn verus_item_skip_reason(item: &ContractItem, opts: &CodegenOptions) -> Option<String> {
+    if item.exempt.is_some() {
+        return Some("exempt from verification".to_owned());
+    }
+    if item.requires.is_empty() && item.ensures.is_empty() {
+        return Some("no requires/ensures clauses".to_owned());
+    }
+    if let Some(reason) = fn_qualifier_skip_reason(&item.signature) {
+        return Some(reason.to_owned());
+    }
+    if item.signature.contains("*const")
+        || item.signature.contains("*mut")
+        || item.output_ty.contains("*const")
+        || item.output_ty.contains("*mut")
+    {
+        return Some("raw pointers are unsupported in standalone Verus lowering".to_owned());
+    }
+    if item.signature.contains("impl ") || item.output_ty.contains("impl ") {
+        return Some("impl Trait is unsupported in standalone Verus lowering".to_owned());
+    }
+    if let Some(missing) = missing_generic_bindings(&item.generics, &opts.type_bindings) {
+        return Some(format!(
+            "generic parameter(s) [{}] require --type-binding T=<Type>",
+            missing.join(", ")
+        ));
+    }
+    if item.kind == ItemKind::Method || item.inputs.iter().any(|p| p.is_self) {
+        return Some("methods require struct context in standalone Verus lowering".to_owned());
+    }
+    for p in &item.inputs {
+        let bound_ty = substitute_type_params(&p.ty, &opts.type_bindings);
+        let Ok(parsed_ty) = syn::parse_str::<syn::Type>(&bound_ty) else {
+            return Some(format!("unsupported Verus type ({}: {})", p.name, p.ty));
+        };
+        if matches!(parsed_ty, syn::Type::Ptr(_)) {
+            return Some("raw pointers are unsupported in standalone Verus lowering".to_owned());
+        }
+        if matches!(parsed_ty, syn::Type::ImplTrait(_)) {
+            return Some("impl Trait is unsupported in standalone Verus lowering".to_owned());
+        }
+        if !is_verus_supported_type(&parsed_ty, 0) {
+            return Some(format!("unsupported Verus type ({}: {})", p.name, p.ty));
+        }
+    }
+    if !item.output_ty.trim().is_empty() && item.output_ty.trim() != "()" {
+        let bound_ret = substitute_type_params(&item.output_ty, &opts.type_bindings);
+        let Ok(parsed_ret) = syn::parse_str::<syn::Type>(&bound_ret) else {
+            return Some(format!(
+                "unsupported Verus return type ({})",
+                item.output_ty
+            ));
+        };
+        if matches!(parsed_ret, syn::Type::Ptr(_)) {
+            return Some("raw pointers are unsupported in standalone Verus lowering".to_owned());
+        }
+        if matches!(parsed_ret, syn::Type::ImplTrait(_)) {
+            return Some("impl Trait is unsupported in standalone Verus lowering".to_owned());
+        }
+        if !is_verus_supported_type(&parsed_ret, 0) {
+            return Some(format!(
+                "unsupported Verus return type ({})",
+                item.output_ty
+            ));
+        }
+    }
+    None
+}
+
+fn is_verus_supported_type(ty: &syn::Type, depth: usize) -> bool {
+    if depth > MAX_TYPE_DEPTH {
+        return false;
+    }
+    match ty {
+        syn::Type::Paren(p) => is_verus_supported_type(&p.elem, depth + 1),
+        syn::Type::Group(g) => is_verus_supported_type(&g.elem, depth + 1),
+        syn::Type::Reference(r) => is_verus_supported_type(&r.elem, depth + 1),
+        syn::Type::Tuple(t) => t
+            .elems
+            .iter()
+            .all(|e| is_verus_supported_type(e, depth + 1)),
+        syn::Type::Array(a) => is_verus_supported_type(&a.elem, depth + 1),
+        syn::Type::Path(tp) => {
+            if tp.qself.is_some() {
+                return false;
+            }
+            let Some(seg) = tp.path.segments.last() else {
+                return false;
+            };
+            let ident = seg.ident.to_string();
+            if tp.path.segments.len() == 1
+                && matches!(
+                    ident.as_str(),
+                    "bool"
+                        | "u8"
+                        | "u16"
+                        | "u32"
+                        | "u64"
+                        | "u128"
+                        | "usize"
+                        | "i8"
+                        | "i16"
+                        | "i32"
+                        | "i64"
+                        | "i128"
+                        | "isize"
+                        | "char"
+                )
+                && matches!(seg.arguments, syn::PathArguments::None)
+            {
+                return true;
+            }
+            if matches!(ident.as_str(), "Option" | "Vec" | "Seq" | "Set")
+                && let syn::PathArguments::AngleBracketed(ab) = &seg.arguments
+                && ab.args.len() == 1
+                && let Some(syn::GenericArgument::Type(inner)) = ab.args.first()
+            {
+                return is_verus_supported_type(inner, depth + 1);
+            }
+            if matches!(ident.as_str(), "Result" | "Map")
+                && let syn::PathArguments::AngleBracketed(ab) = &seg.arguments
+                && ab.args.len() == 2
+            {
+                let mut iter = ab.args.iter();
+                if let (Some(syn::GenericArgument::Type(a)), Some(syn::GenericArgument::Type(b))) =
+                    (iter.next(), iter.next())
+                {
+                    return is_verus_supported_type(a, depth + 1)
+                        && is_verus_supported_type(b, depth + 1);
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+struct VerusBodyChecker {
+    pure: bool,
+}
+
+impl<'ast> Visit<'ast> for VerusBodyChecker {
+    fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
+        if !self.pure {
+            return;
+        }
+        if matches!(node, syn::Stmt::Item(_)) {
+            self.pure = false;
+            return;
+        }
+        syn::visit::visit_stmt(self, node);
+    }
+
+    fn visit_expr(&mut self, node: &'ast syn::Expr) {
+        if !self.pure {
+            return;
+        }
+        match node {
+            syn::Expr::Unsafe(_)
+            | syn::Expr::Macro(_)
+            | syn::Expr::While(_)
+            | syn::Expr::ForLoop(_)
+            | syn::Expr::Loop(_)
+            | syn::Expr::Await(_)
+            | syn::Expr::Yield(_)
+            | syn::Expr::Try(_)
+            | syn::Expr::Closure(_)
+            | syn::Expr::Async(_)
+            | syn::Expr::Const(_) => {
+                self.pure = false;
+            }
+            syn::Expr::Call(call) => {
+                if let syn::Expr::Path(ep) = &*call.func
+                    && let Some(seg) = ep.path.segments.last()
+                    && matches!(seg.ident.to_string().as_str(), "admit" | "assume")
+                {
+                    self.pure = false;
+                    return;
+                }
+                syn::visit::visit_expr(self, node);
+            }
+            _ => syn::visit::visit_expr(self, node),
+        }
+    }
+
+    fn visit_type(&mut self, node: &'ast syn::Type) {
+        if !self.pure {
+            return;
+        }
+        if matches!(
+            node,
+            syn::Type::Ptr(_) | syn::Type::ImplTrait(_) | syn::Type::BareFn(_)
+        ) {
+            self.pure = false;
+            return;
+        }
+        syn::visit::visit_type(self, node);
+    }
+}
+
+fn is_verus_pure_block(block: &syn::Block) -> bool {
+    let mut checker = VerusBodyChecker { pure: true };
+    checker.visit_block(block);
+    checker.pure
+}
+
+struct VerusOldRewriter;
+
+impl VisitMut for VerusOldRewriter {
+    fn visit_expr_mut(&mut self, expr: &mut syn::Expr) {
+        visit_mut::visit_expr_mut(self, expr);
+        let syn::Expr::Call(call) = expr else {
+            return;
+        };
+        let syn::Expr::Path(func_path) = &*call.func else {
+            return;
+        };
+        if func_path.qself.is_some() || !func_path.path.is_ident("old") || call.args.len() != 1 {
+            return;
+        }
+        let arg = &call.args[0];
+        if let Some((old_self_call, members)) = split_self_field_chain(arg) {
+            let mut rebuilt = old_self_call;
+            for member in members {
+                rebuilt = syn::Expr::Field(syn::ExprField {
+                    attrs: Vec::new(),
+                    base: Box::new(rebuilt),
+                    dot_token: Default::default(),
+                    member,
+                });
+            }
+            *expr = rebuilt;
+        }
+    }
+}
+
+fn split_self_field_chain(expr: &syn::Expr) -> Option<(syn::Expr, Vec<syn::Member>)> {
+    let mut members = Vec::new();
+    let mut cur = expr;
+    while let syn::Expr::Field(ef) = cur {
+        members.push(ef.member.clone());
+        cur = &ef.base;
+    }
+    if members.is_empty() {
+        return None;
+    }
+    if let syn::Expr::Path(ep) = cur
+        && ep.qself.is_none()
+        && ep.path.is_ident("self")
+    {
+        members.reverse();
+        let old_self: syn::Expr = syn::parse_quote!(old(self));
+        return Some((old_self, members));
+    }
+    None
+}
+
+fn lower_verus_contract_expr(raw: &str) -> Result<String, String> {
+    let ts: TokenStream = raw
+        .parse()
+        .map_err(|e| format!("failed tokenizing `{raw}`: {e}"))?;
+    let sentinel_ts = rewrite_verus_implies_to_sentinel(ts, 0, true)?;
+    let mut expr: syn::Expr =
+        syn::parse2(sentinel_ts).map_err(|e| format!("failed parsing `{raw}`: {e}"))?;
+
+    let mut old_rewriter = VerusOldRewriter;
+    old_rewriter.visit_expr_mut(&mut expr);
+
+    let mut ret_renamer = RetRenamer;
+    ret_renamer.visit_expr_mut(&mut expr);
+
+    let lowered_ts = replace_verus_implies_sentinel(quote!(#expr), 0)?;
+    Ok(lowered_ts
+        .to_string()
+        .replace("__rattle_verus_implies_arrow__", "==>"))
+}
+
+fn rewrite_verus_implies_to_sentinel(
+    tokens: TokenStream,
+    depth: usize,
+    allow_fat_arrow: bool,
+) -> Result<TokenStream, String> {
+    if depth > MAX_DEPTH {
+        return Err("expression nesting exceeds maximum depth (64)".to_owned());
+    }
+    let tts: Vec<TokenTree> = tokens.into_iter().collect();
+    if allow_fat_arrow {
+        for i in 0..tts.len() {
+            if let TokenTree::Punct(p) = &tts[i]
+                && p.as_char() == '='
+                && p.spacing() == Spacing::Joint
+                && matches!(tts.get(i + 1), Some(TokenTree::Punct(q)) if q.as_char() == '>')
+            {
+                let lhs_raw: TokenStream = tts[..i].iter().cloned().collect();
+                let rhs_raw: TokenStream = tts[i + 2..].iter().cloned().collect();
+                if lhs_raw.is_empty() || rhs_raw.is_empty() {
+                    return Err("malformed `=>` implication".to_owned());
+                }
+                let lhs = rewrite_verus_implies_to_sentinel(lhs_raw, depth + 1, true)?;
+                let rhs = rewrite_verus_implies_to_sentinel(rhs_raw, depth + 1, true)?;
+                return Ok(quote! { __rattle_verus_implies__(#lhs, #rhs) });
+            }
+        }
+    }
+    let mut out = TokenStream::new();
+    let mut i = 0;
+    while i < tts.len() {
+        if is_implies_call(&tts, i)
+            && let Some(TokenTree::Group(g)) = tts.get(i + 1)
+        {
+            let (lhs_raw, rhs_raw) = split_implies_args(g.stream())?;
+            let lhs = rewrite_verus_implies_to_sentinel(lhs_raw, depth + 1, true)?;
+            let rhs = rewrite_verus_implies_to_sentinel(rhs_raw, depth + 1, true)?;
+            out.extend(quote! { __rattle_verus_implies__(#lhs, #rhs) });
+            i += 2;
+            continue;
+        }
+        match &tts[i] {
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Parenthesis => {
+                let inner = rewrite_verus_implies_to_sentinel(g.stream(), depth + 1, true)?;
+                let mut rebuilt = Group::new(Delimiter::Parenthesis, inner);
+                rebuilt.set_span(g.span());
+                out.extend(std::iter::once(TokenTree::Group(rebuilt)));
+            }
+            TokenTree::Group(g)
+                if matches!(g.delimiter(), Delimiter::Bracket | Delimiter::Brace) =>
+            {
+                let inner = rewrite_verus_implies_to_sentinel(g.stream(), depth + 1, false)?;
+                let mut rebuilt = Group::new(g.delimiter(), inner);
+                rebuilt.set_span(g.span());
+                out.extend(std::iter::once(TokenTree::Group(rebuilt)));
+            }
+            other => out.extend(std::iter::once(other.clone())),
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn replace_verus_implies_sentinel(
+    tokens: TokenStream,
+    depth: usize,
+) -> Result<TokenStream, String> {
+    if depth > MAX_DEPTH {
+        return Err("expression nesting exceeds maximum depth (64)".to_owned());
+    }
+    let tts: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut out = TokenStream::new();
+    let mut i = 0;
+    while i < tts.len() {
+        if let TokenTree::Ident(id) = &tts[i]
+            && id == "__rattle_verus_implies__"
+            && let Some(TokenTree::Group(g)) = tts.get(i + 1)
+            && g.delimiter() == Delimiter::Parenthesis
+        {
+            let (lhs_raw, rhs_raw) = split_implies_args(g.stream())?;
+            let lhs = replace_verus_implies_sentinel(lhs_raw, depth + 1)?;
+            let rhs = replace_verus_implies_sentinel(rhs_raw, depth + 1)?;
+            out.extend(quote! { ((#lhs) __rattle_verus_implies_arrow__ (#rhs)) });
+            i += 2;
+            continue;
+        }
+        match &tts[i] {
+            TokenTree::Group(g) => {
+                let inner = replace_verus_implies_sentinel(g.stream(), depth + 1)?;
+                let mut rebuilt = Group::new(g.delimiter(), inner);
+                rebuilt.set_span(g.span());
+                out.extend(std::iter::once(TokenTree::Group(rebuilt)));
+            }
+            other => out.extend(std::iter::once(other.clone())),
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3085,5 +3801,86 @@ mod tests {
         assert!(kani.code.contains("ring_crate::Ring::<u16>::with_capacity"));
         assert!(kani.code.contains("Some(v) => v,"));
         assert!(kani.code.contains("None => return,"));
+    }
+
+    #[test]
+    fn verus_expr_lowering_rewrites_old_ret_and_implies() {
+        let e1 = lower_verus_contract_expr("old(self.count) + 1 == self.count && ret >= 0")
+            .expect("lower e1");
+        assert!(
+            e1.contains("old(self).count") || e1.contains("old (self) . count"),
+            "{e1}"
+        );
+        assert!(e1.contains("result >= 0"), "{e1}");
+
+        let e2 = lower_verus_contract_expr("implies(x > 0, ret > old(x))").expect("lower e2");
+        assert!(e2.contains("==>"), "{e2}");
+        assert!(
+            e2.contains("result > old(x)") || e2.contains("result > old (x)"),
+            "{e2}"
+        );
+    }
+
+    #[test]
+    fn verus_codegen_emits_real_body_and_skips_missing_body_without_escapes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_dir = dir.path().join("src");
+        std::fs::create_dir_all(&src_dir).expect("mkdir src");
+        std::fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+#[spec_fn]
+pub fn is_pos(x: u32) -> bool {
+    x > 0
+}
+
+pub fn inc(x: u32) -> u32 {
+    x + 1
+}
+"#,
+        )
+        .expect("write lib.rs");
+
+        let mut ok_item = sample_item(
+            "demo::inc",
+            ItemKind::Fn,
+            vec![("x", "u32")],
+            "u32",
+            &["x < 100"],
+            &["ret > x"],
+        );
+        ok_item.file = "src/lib.rs".to_owned();
+
+        let mut missing_body_item = sample_item(
+            "demo::missing_fn",
+            ItemKind::Fn,
+            vec![("x", "u32")],
+            "u32",
+            &["x > 0"],
+            &["ret >= x"],
+        );
+        missing_body_item.file = "src/nonexistent.rs".to_owned();
+
+        let manifest = ContractManifest::new(
+            dir.path().to_str().unwrap(),
+            vec![ok_item, missing_body_item],
+            0,
+            0,
+        );
+        let suite = generate_verus_module(&manifest, "demo", false).expect("verus suite");
+        assert_eq!(suite.generated, 1);
+        assert_eq!(suite.skipped, 1);
+        assert!(suite.code.contains("use vstd::prelude::*;"));
+        assert!(suite.code.contains("verus! {"));
+        assert!(suite.code.contains("pub open spec fn is_pos"));
+        assert!(suite.code.contains("-> (result: u32)"));
+        assert!(suite.code.contains("result > x"));
+        assert!(!suite.code.contains("external_body"));
+        assert!(!suite.code.contains("admit("));
+        assert!(!suite.code.contains("assume("));
+        assert_eq!(
+            suite.harnesses[1].skip_reason.as_deref(),
+            Some("body unavailable or unsupported in standalone Verus lowering")
+        );
     }
 }

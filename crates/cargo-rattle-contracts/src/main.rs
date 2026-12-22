@@ -141,6 +141,9 @@ enum InnerCmd {
         /// Override Kani driver binary (e.g., `/path/to/cargo-kani` or mock shim).
         #[arg(long)]
         kani_bin: Option<PathBuf>,
+        /// Override verifier binary (e.g., `cargo-creusot`, `cargo-flux`, `verus`, or mock shim).
+        #[arg(long)]
+        verifier_bin: Option<PathBuf>,
     },
     /// Map inputs, outputs, contracts, and caller->callee boundaries across the workspace.
     Map {
@@ -230,6 +233,27 @@ enum InnerCmd {
         #[arg(long)]
         include_private: bool,
         /// Fall back to `kani::any::<T>()` for unknown parameter types.
+        #[arg(long)]
+        arbitrary: bool,
+        /// Bind generic type parameter to a concrete type (`T=u32`), repeatable.
+        #[arg(long = "type-binding", value_name = "PARAM=TYPE")]
+        type_binding: Vec<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Generate standalone Verus `verus! { ... }` proof module from contracts.
+    Verus {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        #[arg(long)]
+        crate_name: Option<String>,
+        #[arg(long)]
+        include_private: bool,
+        /// Fall back to arbitrary values when supported.
         #[arg(long)]
         arbitrary: bool,
         /// Bind generic type parameter to a concrete type (`T=u32`), repeatable.
@@ -334,6 +358,7 @@ fn run(cmd: InnerCmd) -> Result<ExitCode, String> {
             format,
             output,
             kani_bin,
+            verifier_bin,
         } => cmd_verify(
             &root,
             config.as_deref(),
@@ -355,6 +380,7 @@ fn run(cmd: InnerCmd) -> Result<ExitCode, String> {
             },
             output.as_deref(),
             kani_bin.as_deref(),
+            verifier_bin.as_deref(),
         ),
         InnerCmd::Map {
             root,
@@ -421,6 +447,26 @@ fn run(cmd: InnerCmd) -> Result<ExitCode, String> {
             output,
         } => cmd_codegen(
             CodegenTarget::Kani,
+            &root,
+            config.as_deref(),
+            manifest.as_deref(),
+            crate_name.as_deref(),
+            include_private,
+            arbitrary,
+            &type_binding,
+            output.as_deref(),
+        ),
+        InnerCmd::Verus {
+            root,
+            config,
+            manifest,
+            crate_name,
+            include_private,
+            arbitrary,
+            type_binding,
+            output,
+        } => cmd_codegen(
+            CodegenTarget::Verus,
             &root,
             config.as_deref(),
             manifest.as_deref(),
@@ -781,6 +827,7 @@ fn cmd_map(
 enum CodegenTarget {
     Proptest,
     Kani,
+    Verus,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -837,6 +884,12 @@ fn cmd_codegen(
             include_private,
             &opts,
         )?,
+        CodegenTarget::Verus => codegen::generate_verus_module_with_options(
+            &manifest,
+            &resolved_crate,
+            include_private,
+            &opts,
+        )?,
     };
 
     if let Some(path) = output {
@@ -877,19 +930,27 @@ fn cmd_verify(
     format: OutputFormat,
     output: Option<&Path>,
     kani_bin: Option<&Path>,
+    verifier_bin: Option<&Path>,
 ) -> Result<ExitCode, String> {
     let cfg = RattleConfig::load_or_default(root, config_path)?;
     let mut merged_bindings = cfg.verify.type_bindings.clone();
     merged_bindings.extend(parse_type_bindings(type_binding)?);
 
-    let harness_path = output
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| resolve_under_root(root, &cfg.verify.harness_path));
+    let resolved_backend = backend
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| cfg.verify.backend.clone());
+    let harness_path = output.map(Path::to_path_buf).unwrap_or_else(|| {
+        if resolved_backend == "verus"
+            && cfg.verify.harness_path == Path::new("tests/rattle_kani.rs")
+        {
+            resolve_under_root(root, Path::new("tests/rattle_verus.rs"))
+        } else {
+            resolve_under_root(root, &cfg.verify.harness_path)
+        }
+    });
     let cache_path = resolve_under_root(root, &cfg.verify.cache_path);
     let opts = verify::VerifyOptions {
-        backend: backend
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| cfg.verify.backend.clone()),
+        backend: resolved_backend,
         harness_path,
         cache_path,
         manifest_out: manifest_out.map(Path::to_path_buf),
@@ -901,12 +962,14 @@ fn cmd_verify(
         include_private,
         arbitrary: arbitrary || cfg.verify.arbitrary,
         type_bindings: merged_bindings,
-        kani_bin: kani_bin
+        kani_bin: kani_bin.map(Path::to_path_buf),
+        verifier_bin: verifier_bin
+            .or(kani_bin)
             .map(Path::to_path_buf)
-            .or_else(|| cfg.verify.kani_bin.clone()),
+            .or_else(|| cfg.verify.resolved_verifier_bin().map(Path::to_path_buf)),
     };
 
-    let result = verify::run_kani_verify(root, &cfg, &opts)?;
+    let result = verify::run_verify(root, &cfg, &opts)?;
     let rendered = render_diagnostics(&result.diagnostics, &result.manifest.summary, format)?;
     print!("{rendered}");
 
@@ -958,6 +1021,30 @@ fn cmd_doctor(root: &Path) -> Result<ExitCode, String> {
         Some(v) => println!("[ok] cargo-kani: {v}"),
         None => println!(
             "[optional] cargo-kani: not installed (optional for `cargo rattle-contracts kani`)"
+        ),
+    }
+    match probe("cargo-creusot", &["--version"]) {
+        Some(v) => println!("[ok] cargo-creusot: {v}"),
+        None => println!(
+            "[optional] cargo-creusot: not installed (optional for `cargo rattle-contracts verify --backend creusot`)"
+        ),
+    }
+    match probe("cargo-flux", &["--version"]) {
+        Some(v) => println!("[ok] cargo-flux: {v}"),
+        None => println!(
+            "[optional] cargo-flux: not installed (optional for `cargo rattle-contracts verify --backend flux`)"
+        ),
+    }
+    match probe("rustc-flux", &["--version"]) {
+        Some(v) => println!("[ok] rustc-flux: {v}"),
+        None => println!(
+            "[optional] rustc-flux: not installed (optional for `cargo rattle-contracts verify --backend flux`)"
+        ),
+    }
+    match probe("verus", &["--version"]) {
+        Some(v) => println!("[ok] verus: {v}"),
+        None => println!(
+            "[optional] verus: not installed (optional for `cargo rattle-contracts verify --backend verus` and `verus`)"
         ),
     }
     let cfg_exists = root.join("rattle.toml").exists();

@@ -1,6 +1,6 @@
 # DSL, Configuration & CLI Reference
 
-Complete reference for `rattle-contracts` (`0.5.0`) attributes, expression operators, Mode A `#[cfg(kani)]` formal verification lowering, static purity/anti-gaming checks, `rattle.toml` configuration (`[policy]`, `[ratchet]`, `[paths]`, `[verify]`), manifest/`ProofStatus`/baseline schemas, and `cargo rattle-contracts` CLI flags.
+Complete reference for `rattle-contracts` (`0.6.0`) attributes, expression operators, Mode A `#[cfg(kani)]` formal verification lowering, static purity/anti-gaming checks, `rattle.toml` configuration (`[policy]`, `[ratchet]`, `[paths]`, `[verify]`), manifest/`ProofStatus`/baseline schemas, and `cargo rattle-contracts` CLI flags.
 
 ---
 
@@ -336,6 +336,12 @@ Probes local `rustc`, `rustup` nightly (`rustc-dev`), `cargo-kani`, `rattle.toml
 | `0` | Success (no errors; `diff` without removed contracts or without `--fail-on-removed`). |
 | `1` | Policy/check error(s) in `check`, or `has_removed_contracts == true` with `diff --fail-on-removed`. |
 | `2` | Runtime/CLI error: missing explicit `--config`, invalid TOML/JSON, invalid `--type-binding`, invalid `--changed-since` git ref, or rejected baseline growth. |
+
+### Deductive & Refinement Bridges (`v0.6.0`)
+
+- **Features (`rattle-macros` / `rattle-contracts`):** `creusot` (`impl ::creusot_contracts::Invariant` + `result`/`old(...)`), `flux` (non-`old` scalar/slice `.len()` refinement subset via `flux_rs::sig`), and `kani-contracts` (Mode B `-Zfunction-contracts` with `(*__rattle_res)` and `#[kani::modifies]` note). Each is gated with `#[cfg(feature = "...")]` and emits `#[cfg_attr(...)]` + `#[allow(unknown_lints, unexpected_cfgs)]`.
+- **CLI & config:** `verify --backend <kani|creusot|flux|verus>` accepts `--verifier-bin <PATH>` (keeping `--kani-bin`), `[verify].verifier_bin` in `rattle.toml`, and `cargo rattle-contracts verus` emits standalone `verus! { ... }` modules (`old(self).field`, `==>`, pure `#[spec_fn]`, skipping unsupported/unavailable bodies without `external_body`/`admit()`). `doctor` also probes `cargo-creusot`, `cargo-flux`, `rustc-flux`, and `verus`.
+- **Soundness guards:** `ProofStatus::Proved` (`backend: "creusot"|"flux"|"verus"`) stays distinct from `BoundedProved` (Kani `--unwind`); `audit_no_proof_escapes` blocks `trusted`, `admit()`, `#[verifier::admit]`, `#[verifier::external_body]`, `assume(false)`, `proof_assert!(false)`, `kani::assume(false)`, and `ensures(true)`.
 
 ### Environment Variables (`rattle-lint` Nightly Companion)
 

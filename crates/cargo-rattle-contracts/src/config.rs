@@ -63,6 +63,8 @@ pub struct VerifyConfig {
     pub arbitrary: bool,
     pub type_bindings: BTreeMap<String, String>,
     pub kani_bin: Option<PathBuf>,
+    #[serde(default)]
+    pub verifier_bin: Option<PathBuf>,
 }
 
 impl Default for VerifyConfig {
@@ -77,7 +79,15 @@ impl Default for VerifyConfig {
             arbitrary: false,
             type_bindings: BTreeMap::new(),
             kani_bin: None,
+            verifier_bin: None,
         }
+    }
+}
+
+impl VerifyConfig {
+    #[must_use]
+    pub fn resolved_verifier_bin(&self) -> Option<&Path> {
+        self.verifier_bin.as_deref().or(self.kani_bin.as_deref())
     }
 }
 
