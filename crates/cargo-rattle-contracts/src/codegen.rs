@@ -116,14 +116,14 @@ fn manifest_allows_rattle_invariant(manifest: &ContractManifest, crate_ident: &s
             return true;
         }
     }
-    let Some(deps) = val.get("dependencies").and_then(toml::Value::as_table) else {
+    let deps = val.get("dependencies").and_then(toml::Value::as_table);
+    let dev_deps = val.get("dev-dependencies").and_then(toml::Value::as_table);
+    let targets = val.get("target").and_then(toml::Value::as_table);
+    if deps.is_none() && dev_deps.is_none() && targets.is_none() {
         return true;
-    };
-    deps_has_rattle_contracts(deps)
-        || val
-            .get("dev-dependencies")
-            .and_then(toml::Value::as_table)
-            .is_some_and(deps_has_rattle_contracts)
+    }
+    deps.is_some_and(deps_has_rattle_contracts)
+        || dev_deps.is_some_and(deps_has_rattle_contracts)
         || target_deps_has_rattle_contracts(&val)
 }
 
@@ -2871,6 +2871,47 @@ mod tests {
             "{}",
             kani.code
         );
+    }
+
+    #[test]
+    fn skips_external_invariant_when_only_dev_dependencies_exist_without_rattle_contracts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"dev-only\"\nversion = \"0.1.0\"\n[dev-dependencies]\ncontracts = \"0.6\"\n",
+        )
+        .expect("write Cargo.toml");
+
+        let items = vec![
+            sample_struct_with_invariant("src::lib::Gauge", "self.val <= 100"),
+            sample_item(
+                "src::lib::Gauge::new",
+                ItemKind::Method,
+                vec![("val", "u16")],
+                "Self",
+                &["val <= 100"],
+                &["ret.val() == val"],
+            ),
+            sample_item(
+                "src::lib::Gauge::bump",
+                ItemKind::Method,
+                vec![("self", "&mut self"), ("delta", "u16")],
+                "u16",
+                &["delta < 10"],
+                &["ret <= 100"],
+            ),
+        ];
+        let manifest = ContractManifest::new(dir.path().to_string_lossy(), items, 0, 0);
+        assert!(!manifest_allows_rattle_invariant(&manifest, "dev_only"));
+
+        let pt = generate_proptest_suite(&manifest, "dev_only", false).expect("proptest");
+        assert!(
+            !pt.code
+                .contains("prop_assert!(::rattle_contracts::Invariant::check_invariant(&__self))"),
+            "{}",
+            pt.code
+        );
+        assert!(pt.code.contains("NOTE: skipped"), "{}", pt.code);
     }
 
     #[test]

@@ -36,7 +36,7 @@
 
 `rattle-contracts` brings stable enforcement, ratchet baselines, `#![no_std]` support, and IR diffing while keeping attribute ergonomics close to `contracts`:
 
-| `contracts` (`0.6.11`) | `rattle-contracts` (`0.4.0`) | Notes |
+| `contracts` (`0.6.11`) | `rattle-contracts` (`0.4.1`) | Notes |
 | :--- | :--- | :--- |
 | `#[requires(x > 0)]` | `#[requires(x > 0)]` | Supports optional message: `#[requires(x > 0, "positive")]` |
 | `#[ensures(ret > x)]` | `#[ensures(ret > x)]` | Return value is bound as `ret` |

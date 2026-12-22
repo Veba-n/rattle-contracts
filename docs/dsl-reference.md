@@ -1,6 +1,6 @@
 # DSL, Configuration & CLI Reference
 
-Complete reference for `rattle-contracts` (`0.4.0`) attributes, expression operators, static purity/anti-gaming checks, `rattle.toml` configuration, and `cargo rattle-contracts` CLI flags.
+Complete reference for `rattle-contracts` (`0.4.1`) attributes, expression operators, static purity/anti-gaming checks, `rattle.toml` configuration, manifest/baseline schemas, and `cargo rattle-contracts` CLI flags.
 
 ---
 
@@ -23,18 +23,42 @@ All attributes and macros are exported from `rattle_contracts::prelude::*` (and 
 | `#[opaque]` | `mod`, `struct`, `enum`, `fn` | **None** | Marks an opaque trust boundary; restricts public fields and `internal`/`raw` re-exports. |
 | `#[exempt(...)]` | `fn`, method | `reason = "..." [, owner = "..."] [, expires = "YYYY-MM-DD"]` | Justified contract exemption; audited by `cargo-rattle-contracts`. Skips `#[invariant]` injection on `impl` methods. |
 
-### `#[contract(...)]` Clauses
+### `#[contract(...)]` Clauses & Variant Sugar Expansion
 
 `#[contract(...)]` accepts any combination of the following clauses:
 
 - `requires(expr [, "msg"])` — precondition checked on entry.
 - `ensures(expr [, "msg"])` — postcondition checked on exit (`ret` and `old(...)` allowed).
-- `ok_ensures(expr [, "msg"])` — lowers to `(!ret.is_ok() || (expr))`; checked when `ret` is `Ok(_)`. `ret` remains the full `Result<T, E>` (e.g., `ret.as_ref().unwrap()`).
-- `err_ensures(expr [, "msg"])` — lowers to `(!ret.is_err() || (expr))`; checked when `ret` is `Err(_)`.
-- `some_ensures(expr [, "msg"])` — lowers to `(!ret.is_some() || (expr))`; checked when `ret` is `Some(_)`.
-- `none_ensures(expr [, "msg"])` — lowers to `(!ret.is_none() || (expr))`; checked when `ret` is `None`.
+- `ok_ensures(expr [, "msg"])` — checked only when `ret` is `Ok(_)`.
+- `err_ensures(expr [, "msg"])` — checked only when `ret` is `Err(_)`.
+- `some_ensures(expr [, "msg"])` — checked only when `ret` is `Some(_)`.
+- `none_ensures(expr [, "msg"])` — checked only when `ret` is `None`.
 - `invariant(expr [, "msg"])` — function-level entry/exit invariant (`old(...)` forbidden).
 - `spec(path::to::spec_item)` — associates a specification twin reference in `contracts-manifest.json`.
+
+Exact expansion of `Option`/`Result` variant sugar clauses (`ret` always remains the full `Result<T, E>` or `Option<T>` value):
+
+| Sugar Clause | Proc-Macro Lowering (`rattle-macros`) | Scanner / Manifest IR Form (`rattle-ir`) |
+| :--- | :--- | :--- |
+| `ok_ensures(expr)` | `(!ret.is_ok() \|\| (expr))` | `ret.is_ok() => (expr)` |
+| `err_ensures(expr)` | `(!ret.is_err() \|\| (expr))` | `ret.is_err() => (expr)` |
+| `some_ensures(expr)` | `(!ret.is_some() \|\| (expr))` | `ret.is_some() => (expr)` |
+| `none_ensures(expr)` | `(!ret.is_none() \|\| (expr))` | `ret.is_none() => (expr)` |
+
+### Stacked Attribute Execution Order
+
+Stacked attributes on the same function (`#[requires(...)]`, `#[ensures(...)]`, `#[invariant(...)]`, `#[contract(...)]`) are coalesced in top-to-bottom source order and lowered into a single wrapper:
+
+1. **Entry checks** (guarded by `if CHECKS_ENABLED`):
+   1. Type invariant entry check (when inside `#[invariant] impl`, for `&self`, `&mut self`, or `self`).
+   2. Function-level `#[invariant(...)]` clauses (when a `self` receiver exists), in source order.
+   3. `#[requires(...)]` / `contract(requires(...))` clauses, in source order.
+   4. `old(...)` snapshot capture (only evaluated when `CHECKS_ENABLED` is `true`).
+2. **Function body** (wrapped in `__rattle_call_once` for sync `fn` or `async { ... }.await` for `async fn`, so early `return`s still run exit checks).
+3. **Exit checks** (guarded by `if CHECKS_ENABLED`):
+   1. Type invariant exit check (for `&self`/`&mut self`, or constructors returning `Self`, `Option<Self>`, or `Result<Self, _>`).
+   2. Function-level `#[invariant(...)]` exit checks (for `&self`/`&mut self`), in source order.
+   3. `#[ensures(...)]` / `*_ensures(...)` clauses, in source order.
 
 ### `#[invariant]` Placement Rules
 
@@ -55,6 +79,12 @@ All attributes and macros are exported from `rattle_contracts::prelude::*` (and 
 | `old(expr)` | `ensures`, `*_ensures` | Captures `expr` before body execution using autoref specialization (`Copy` copies bitwise without `.clone()`; non-`Copy` `Clone` calls `.clone()`). Skipped completely when `CHECKS_ENABLED` is `false`. |
 | `a => b` | Any contract clause | Right-associative short-circuiting implication lowered to `(!(a) \|\| (b))`. Descends into `(...)` but leaves `{...}` `match` arms untouched (max nesting depth: 64). |
 | `implies(a, b)` | Any contract clause / manual code | `pub const fn implies(premise: bool, conclusion: bool) -> bool` (`!premise \|\| conclusion`). Evaluates both arguments eagerly as a normal function call; lowered to `(!a \|\| b)` in `proptest`/`kani` codegen. |
+
+**`old(...)` `Copy` vs `Clone` Semantics (`OldCapture`):**
+- `old(expr)` lowers to `(&OldCapture(&(#expr))).__rattle_capture()`.
+- If `expr` evaluates to a `T: Copy` type, Rust method resolution selects `CopyCapture<T>` implemented for `&OldCapture<'_, T>` and performs a bitwise `*self.0` copy **without** calling `.clone()` (even if `T` also implements `Clone` or `Clone` is expensive/absent).
+- If `expr` evaluates to a non-`Copy` `T: Clone` type, resolution falls back to `CloneCapture<T>` implemented for `OldCapture<'_, T>` and calls `self.0.clone()`.
+- When `CHECKS_ENABLED` is `false`, `old(...)` expressions and `.clone()` calls are skipped completely.
 
 **Compile-time `old(...)` rejections:**
 - `old(...)` inside `#[requires]`, `#[invariant]`, or `#[loop_invariant]`
@@ -129,6 +159,55 @@ All fields use `#[serde(default)]` and are optional.
 | `include` | `Vec<String>` | `["src/**/*.rs"]` | Glob patterns of Rust files to scan. Use `["crates/*/src/**/*.rs"]` at workspace roots. |
 | `exclude` | `Vec<String>` | `["target/**", "**/tests/**", "**/benches/**", "**/examples/**"]` | Glob patterns excluded from scanning (`#[cfg(test)]` modules are also skipped). |
 
+### `#[cfg_attr]` & `external_contract_attrs` Matching Rules
+
+When scanning source files, `cargo-rattle-contracts` normalizes both `#[cfg_attr(...)]` and external contract attributes:
+- **`#[cfg_attr(cond, ...)]` recursion:** Unwraps arbitrary `cfg_attr` conditions recursively up to depth **8** (regardless of active Cargo features), recognizing nested `requires`, `ensures`, `*_ensures`, `invariant`, `contract`, `exempt`, `opaque`, `spec`, `spec_fn`, and configured `external_contract_attrs`.
+- **Pattern normalization:** Strips whitespace and leading `::` from both the attribute path and each entry in `policy.external_contract_attrs`. An attribute matches if `norm_attr == norm_pat` or `norm_attr.ends_with("::<norm_pat>")`.
+- **Message stripping (`, "msg"`):** For list-style attributes (`#[attr(expr, "msg")]`), tokens after the top-level comma are stripped so only `expr` is extracted into the manifest. Name-value attributes (`#[attr = "expr"]`) are also supported.
+- **Closure prefix stripping (`|ret|` / `|result|`):** For `ensures`, `post`, `debug_ensures`, `test_ensures`, `ok_ensures`, `err_ensures`, `some_ensures`, and `none_ensures`, if the extracted expression is a single-argument closure whose parameter is `ret` or `result` (e.g., `#[core::contracts::ensures(|ret| ret > x)]`), the `|ret|` header is stripped so `ret > x` is recorded uniformly.
+- **Attribute kind mapping (by final path segment, case-insensitive):**
+  - `requires`, `pre`, `debug_requires`, `test_requires` -> `requires`
+  - `ensures`, `post`, `debug_ensures`, `test_ensures` -> `ensures`
+  - `ok_ensures`, `err_ensures`, `some_ensures`, `none_ensures` -> variant sugar `ensures`
+  - `invariant`, `debug_invariant`, `test_invariant` -> `invariants`
+
+---
+
+## Manifest, Baseline & Boundary Map Schemas (`schema_version = 1`)
+
+All JSON artifacts produced by `rattle-ir` and `cargo-rattle-contracts` carry `"schema_version": 1` and validate versions strictly via `validate_schema_version` (empty `{}` or unsupported versions are rejected). Optional fields use `#[serde(default)]` for forward/backward compatibility across `0.3.x` and `0.4.x` `schema_version = 1` tools.
+
+### `rattle-baseline.json` Format & Ratchet Lifecycle
+
+```json
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "id": "src::legacy::parse_header",
+      "file": "src/legacy.rs",
+      "rule": "missing_contract"
+    }
+  ]
+}
+```
+
+- Entries are deduplicated and sorted by `(id, file, rule)`.
+- Only `baseline_eligible` diagnostics (`missing_contract`) are recorded; hygiene, purity, and opaque violations cannot be suppressed by a baseline.
+- **Lifecycle:**
+  1. `cargo rattle-contracts baseline` snapshots current `missing_contract` items.
+  2. `cargo rattle-contracts check --baseline rattle-baseline.json` downgrades baselined entries to warnings while failing (`exit 1`) on any newly added uncontracted item.
+  3. `cargo rattle-contracts baseline --update` removes resolved entries and refuses growth (`exit 2`) unless `--allow-growth` is explicitly passed.
+
+### `map` Output Formats (`text` / `mermaid` / `dot` / `json`)
+
+`cargo rattle-contracts map` builds a `BoundaryMap` (`schema_version = 1`) over all function-like items:
+- **`text`:** Lists each node (`id`, `file:line`, `req`, `ens`, `exits`, `out`) followed by `summary: nodes=... edges=... unchecked_edges=... opaque_crossings=... unconstrained_inputs=... unconstrained_outputs=...`.
+- **`mermaid`:** Emits `flowchart LR` with node IDs hashed by 6-char FNV-1a suffixes, `[OPAQUE]` tags, `(CONTRACTED)` / `(EXEMPT)` / `(MISSING)` / `(LOCAL)` labels, and `-->` edges (`-.->|UNCHECKED|` for unchecked boundaries, `==>|OPAQUE|` for opaque crossings).
+- **`dot`:** Emits `digraph rattle_boundaries { rankdir=LR; ... }` with status colors (`darkgreen`, `gray40`, `crimson`, `steelblue`) and dashed/bold boundary edges.
+- **`json`:** Emits the full `BoundaryMap`: `schema_version`, `nodes` (`id`, `file`, `line`, `status`, `opaque`, `inputs`, `output_ty`, `entry_guards`, `exit_guarantees`, `exit_points`, `unconstrained_inputs`, `constrains_output`), `edges` (`caller`, `callee`, `callee_resolved`, `callee_status`, `crosses_opaque`, `unchecked_boundary`), `findings` (`uncontracted_callee`, `unconstrained_input`, `unconstrained_output`, `opaque_boundary_entry`), and `summary`.
+
 ---
 
 ## CLI Reference (`cargo rattle-contracts`)
@@ -201,3 +280,10 @@ Probes local `rustc`, `rustup` nightly (`rustc-dev`), `cargo-kani`, `rattle.toml
 | `0` | Success (no errors; `diff` without removed contracts or without `--fail-on-removed`). |
 | `1` | Policy/check error(s) in `check`, or `has_removed_contracts == true` with `diff --fail-on-removed`. |
 | `2` | Runtime/CLI error: missing explicit `--config`, invalid TOML/JSON, invalid `--type-binding`, invalid `--changed-since` git ref, or rejected baseline growth. |
+
+### Environment Variables (`rattle-lint` Nightly Companion)
+
+| Variable | Values | Effect |
+| :--- | :--- | :--- |
+| `RATTLE_LINT_SKIP_CRATES` | Comma-separated crate names (e.g., `rattle_core,rattle_ir`) | Skips HIR/Ty inspection for listed workspace/dependency crates when running under `RUSTC_WORKSPACE_WRAPPER`. |
+| `RATTLE_LINT_DENY` | `1` or `true` | Causes `rattle-lint` to exit with `ExitCode::FAILURE` if `callbacks.findings > 0`. |

@@ -1,6 +1,6 @@
 # Adoption Cookbook
 
-Copy-pasteable recipes for adopting `rattle-contracts` (`0.4.0`) in greenfield libraries, multi-crate workspaces, `#![no_std]` firmware, `async`/`unsafe` code, property/formal testing, and GitHub Actions CI.
+Copy-pasteable recipes for adopting `rattle-contracts` (`0.4.1`) in greenfield libraries, 50k-LOC legacy repositories, multi-crate workspaces, `#![no_std]` firmware, `async`/`unsafe` code, property/formal testing, and GitHub Actions CI.
 
 ---
 
@@ -15,7 +15,7 @@ edition = "2021"
 rust-version = "1.71"
 
 [dependencies]
-rattle-contracts = "0.4.0"
+rattle-contracts = "0.4.1"
 ```
 
 ```rust
@@ -65,7 +65,27 @@ impl Account {
 
 ---
 
-## 2. Legacy Multi-Crate Cargo Workspace Ratchet
+## 2. Step-by-Step Migration in a 50k-LOC Legacy Repo (Phase 0 to Phase 4)
+
+Adopting contracts in a large existing codebase works best as a staged ratchet instead of a single massive refactor:
+
+- **Phase 0 — Scaffold & Baseline (zero behavior change):**
+  1. Run `cargo rattle-contracts init` at the repo/workspace root and configure `[paths].include` (e.g., `["crates/*/src/**/*.rs"]`).
+  2. Run `cargo rattle-contracts baseline` to snapshot every uncontracted public item into `rattle-baseline.json`.
+- **Phase 1 — Gate New & Changed Code Only:**
+  1. Enforce `cargo rattle-contracts check --baseline rattle-baseline.json --changed-since origin/main` in PR CI.
+  2. Existing legacy items emit warnings; any **new** public function without a contract or justified `#[exempt(reason = "...")]` fails (`exit 1`).
+- **Phase 2 — Contract Trust Boundaries & External Macros:**
+  1. Prioritize public entrypoints, parsers, state machines, and `#[invariant]` structs.
+  2. If migrating incrementally from `contracts`, `kani`, or `core::contracts`, list them under `[policy].external_contract_attrs` in `rattle.toml`.
+- **Phase 3 — Tighten Boundaries & Shrink the Ratchet:**
+  1. Enable `--deny-unchecked-calls --warn-opaque-entries --warn-io-gaps` to surface uncontracted internal callees and missing postconditions.
+  2. Run `cargo rattle-contracts baseline --update` in PRs that add contracts so `rattle-baseline.json` strictly shrinks (`allow_growth = false`).
+- **Phase 4 — Property Testing, Formal Proofs & Code Scanning:**
+  1. Generate `proptest` suites (`cargo rattle-contracts proptest -o tests/rattle_proptests.rs`) and optional `kani` harnesses.
+  2. Upload `--format sarif` reports to GitHub Code Scanning and track PR diffs via `cargo rattle-contracts diff`.
+
+### Multi-Crate Cargo Workspace Ratchet
 
 Workspace roots typically have no root `src/` directory, so set `[paths].include` in `rattle.toml`:
 
@@ -114,7 +134,7 @@ cargo rattle-contracts baseline --update
 
 ```toml
 [dependencies]
-rattle-contracts = { version = "0.4.0", default-features = false, features = [
+rattle-contracts = { version = "0.4.1", default-features = false, features = [
   "runtime-checks",
   "audit-only",
   "custom-handler",
@@ -157,12 +177,19 @@ Targets with native `target_has_atomic = "ptr"` can use `custom-handler` without
 
 ```toml
 [dependencies]
-rattle-contracts = { version = "0.4.0", default-features = false, features = [
+rattle-contracts = { version = "0.4.1", default-features = false, features = [
   "runtime-checks-debug",
   "custom-handler",
   "tracing",
 ] }
 ```
+
+### Custom `ViolationHandler` Thread-Safety & Library-vs-Binary Rule
+
+- **Library vs. Binary Rule (`custom-handler` vs. `audit-only`):** Cargo unifies Cargo features across the entire dependency graph. **Never** enable `audit-only` or `runtime-checks-off` inside a published library crate's `[dependencies]`, or you silently suppress panics/checks for downstream binaries. In libraries, stick to default features or `custom-handler`; reserve `audit-only` and `runtime-checks-off` strictly for top-level binary crates.
+- **Lock-Free & `#![no_std]` Handler Registration:** `set_violation_handler(handler)` stores a non-capturing `fn(&ContractViolation<'_>)` pointer into a process-wide `AtomicPtr<()>` using `Ordering::Release`, and `handle_violation` loads it with `Ordering::Acquire` and returns immediately after calling it (skipping `tracing`/`log`/`defmt` and `panic!`).
+  - Your handler **must be thread-safe and re-entrant** (use atomics or lock-free ring buffers, never non-reentrant mutexes or blocking I/O inside ISRs or contracted callbacks).
+  - Register the handler once during startup (`main` or firmware init), and call `clear_violation_handler()` in test teardown if tests temporarily swap handlers.
 
 ---
 
@@ -268,6 +295,26 @@ cargo kani
 - **Avoid `usize` capacity OOMs:** When a constructor or function takes a `cap: usize` / `len: usize` used to allocate (`Vec::with_capacity(cap)`), constrain it in `#[requires(cap > 0 && cap <= 4096)]` (or `<= 1024`). Otherwise `proptest` or `kani` can sample `usize::MAX` and abort with OOM.
 - **Skipped items:** `async fn`, `unsafe fn`, and `&self`/`&mut self` methods whose type lacks a discovered public `new` / `with_capacity` / `default` constructor are emitted with `// SKIPPED ...` comments rather than broken code.
 
+### Real Bug-Finding Example with `proptest` (`first_non_neg`)
+
+Generated property tests shrink counterexamples automatically when an implementation violates its contract. Consider a slice helper with an off-by-one bug that misses index `0`:
+
+```rust
+use rattle_contracts::prelude::*;
+
+#[contract(
+    some_ensures(xs[ret.unwrap()] >= 0),
+    some_ensures(xs[..ret.unwrap()].iter().all(|&v| v < 0)),
+    none_ensures(xs.iter().all(|&v| v < 0)),
+)]
+pub fn first_non_neg(xs: &[i32]) -> Option<usize> {
+    // Bug: starts scanning at index 1, missing `xs[0] >= 0`!
+    (1..xs.len()).find(|&i| xs[i] >= 0)
+}
+```
+
+Running `cargo rattle-contracts proptest -o tests/rattle_proptests.rs && cargo test` shrinks `xs` directly to `xs = [0]`, where `first_non_neg(&[0])` returns `None` and triggers the `none_ensures` assertion (`xs.iter().all(|&v| v < 0)` fails on `0`).
+
 ---
 
 ## 6. GitHub Actions CI + SARIF `v2.1.0` Code Scanning
@@ -330,3 +377,15 @@ jobs:
 
 **`check` fails on existing functions even though `rattle-baseline.json` exists**
 : Ratchet mode is opt-in per invocation: pass `--baseline rattle-baseline.json` to `cargo rattle-contracts check`. Without `--baseline`, the CLI prints a `note:` reminder on stderr and treats all `missing_contract` findings as errors.
+
+---
+
+## 8. Cross-Platform Tips (Windows & macOS) & `v0.4.1` Notes
+
+- **Windows & macOS path normalization:** `cargo-rattle-contracts` strips canonicalized and Windows verbatim (`\\?\`) prefixes, converts `\` to `/`, and runs `git -C <root> -c core.quotepath=false diff --name-only --relative ...` so `rattle-baseline.json`, `contracts-manifest.json`, and `--changed-since` work identically across Linux, macOS, and Windows.
+- **SARIF redirection on Windows PowerShell:** Prefer `cargo rattle-contracts check --format sarif | Out-File -Encoding utf8 target/rattle.sarif` (or run under `shell: bash` in GitHub Actions) so BOM/UTF-16 encoding issues do not break `upload-sarif@v3`.
+- **`v0.4.1` highlights:**
+  - Edition 2021 `unsafe fn` contract lowering and elided-lifetime reference returns (`&str`, `Option<&T>`) now compile cleanly inside the `__rattle_call_once` wrapper.
+  - Nightly `core-contracts` guards against emitting `#[::core::contracts::ensures]` on `async fn`.
+  - `proptest` and `kani` codegen respects `[lib].name` over `[package].name`, lowers `implies(a, b)` safely, and omits `Invariant::check_invariant` calls (with a `// NOTE: skipped` comment) when `rattle-contracts` is absent from `Cargo.toml`.
+  - `rattle-lint` supports `RATTLE_LINT_SKIP_CRATES` and `RATTLE_LINT_DENY=1`.

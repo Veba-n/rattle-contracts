@@ -1,7 +1,7 @@
 {
   "name": "rattle-contracts",
   "displayName": "Rattle Contracts (Rust DbC)",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Design-by-Contract workflow for Rust (libs MSRV 1.71+, CLI 1.88+): scaffold rattle.toml/CI, author pure requires/ensures/invariant/spec/opaque contracts, enforce ratchet baselines & SARIF/opaque boundaries, inspect IR diffs, and generate proptest/Kani harnesses.",
   "author": {
     "name": "Veba-n",

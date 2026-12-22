@@ -1,16 +1,18 @@
 # `rattle-contracts`
 
+**[English](https://github.com/Veba-n/rattle-contracts/blob/main/README.md) · [Türkçe](https://github.com/Veba-n/rattle-contracts/blob/main/README.tr.md)**
+
 [![CI](https://github.com/Veba-n/rattle-contracts/actions/workflows/ci.yml/badge.svg)](https://github.com/Veba-n/rattle-contracts/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/rattle-contracts.svg)](https://crates.io/crates/rattle-contracts)
 [![docs.rs](https://docs.rs/rattle-contracts/badge.svg)](https://docs.rs/rattle-contracts)
 [![MSRV libs 1.71+ | CLI 1.88+](https://img.shields.io/badge/MSRV-libs%201.71%2B%20%7C%20CLI%201.88%2B-blue.svg)](https://github.com/Veba-n/rattle-contracts/blob/main/docs/ecosystem-and-migration.md)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/Veba-n/rattle-contracts/blob/main/README.md#license)
 
 > **Independent Community Project:** Inspired by Anthropic's Rattle (`anthropics/rattle`). Not affiliated with or endorsed by Anthropic.
 >
-> **Docs:** [DSL & CLI Reference](https://github.com/Veba-n/rattle-contracts/blob/main/docs/dsl-reference.md) · [Adoption Cookbook](https://github.com/Veba-n/rattle-contracts/blob/main/docs/adoption-cookbook.md) · [Ecosystem & Migration](https://github.com/Veba-n/rattle-contracts/blob/main/docs/ecosystem-and-migration.md) · [Changelog](https://github.com/Veba-n/rattle-contracts/blob/main/CHANGELOG.md) · [Security](https://github.com/Veba-n/rattle-contracts/blob/main/SECURITY.md)
+> **Docs:** [DSL & CLI Reference](https://github.com/Veba-n/rattle-contracts/blob/main/docs/dsl-reference.md) · [Adoption Cookbook](https://github.com/Veba-n/rattle-contracts/blob/main/docs/adoption-cookbook.md) · [Architecture](https://github.com/Veba-n/rattle-contracts/blob/main/docs/architecture.md) · [Examples Walkthrough](https://github.com/Veba-n/rattle-contracts/blob/main/docs/examples-walkthrough.md) · [Ecosystem & Migration](https://github.com/Veba-n/rattle-contracts/blob/main/docs/ecosystem-and-migration.md) · [Türkçe Docs](https://github.com/Veba-n/rattle-contracts/blob/main/docs/tr/README.md) · [Changelog](https://github.com/Veba-n/rattle-contracts/blob/main/CHANGELOG.md) · [Security](https://github.com/Veba-n/rattle-contracts/blob/main/SECURITY.md)
 
-Stable-Rust Design-by-Contract workspace (`libs 1.71+` Edition 2021, `CLI 1.88+` Edition 2024):
+Stable-Rust Design-by-Contract workspace (`v0.4.1`, `libs 1.71+` Edition 2021, `CLI 1.88+` Edition 2024):
 - **`rattle-core` (`#![no_std]`)**: zero mandatory `alloc`, `ContractViolation` telemetry, `custom-handler`, `audit-only`, and optional `log` / `tracing` / `defmt` / `portable-atomic` backends.
 - **`rattle-macros`**: `#[contract]`, `#[requires]`, `#[ensures]`, `#[invariant]`, `#[loop_invariant]`, `#[spec]`, `#[spec_fn]`, `#[opaque]`, `#[exempt]`, and `loop_check!`.
 - **`rattle-ir` & `cargo-rattle-contracts`**: deterministic `contracts-manifest.json` (`schema_version = 1`), `ImplOnlyChanged` PR diffs, ratchet `rattle-baseline.json`, SARIF `2.1.0`, boundary maps, and `proptest`/`kani` codegen.
@@ -136,14 +138,27 @@ cargo rattle-contracts proptest --root examples/bank_account -o examples/bank_ac
 cargo test -p example-bank-account --tests
 ```
 
-## Feature Flags, MSRV & `docs.rs`
+## Feature Flags, MSRV & Verification Matrix
 
 - **Defaults:** `default = ["std", "runtime-checks-debug"]`.
 - **Check toggles:** `runtime-checks-off` (false, highest precedence) > `runtime-checks` (always on) > `runtime-checks-debug` (`debug_assertions`).
 - **Violation handling & logging:** `custom-handler`, `audit-only` (top-level binaries only), `log`, `tracing`, `defmt` (`1.81+`), `portable-atomic`.
 - **Nightly bridge:** `core-contracts` (`#![feature(contracts)]`).
-- **MSRV:** Libraries (`rattle-core`, `rattle-ir`, `rattle-macros`, `rattle-contracts`) target **`1.71+`** (Edition 2021; `defmt` needs `1.81+`). `cargo-rattle-contracts` targets **`1.88+`** (Edition 2024). `core-contracts` and `rattle-lint` require **nightly**.
+- **MSRV & targets:** Libraries (`rattle-core`, `rattle-ir`, `rattle-macros`, `rattle-contracts`) target **`1.71+`** (Edition 2021; `defmt` needs `1.81+`). `cargo-rattle-contracts` targets **`1.88+`** (Edition 2024). `core-contracts` and `rattle-lint` require **nightly**. Verified across Linux, macOS, and Windows; `rustc` `1.71` / `1.81` / `1.88`; and cross targets `thumbv6m-none-eabi`, `thumbv7em-none-eabihf`, and `wasm32-unknown-unknown`.
 - **`docs.rs`:** Builds with `["std", "runtime-checks-debug", "custom-handler", "log", "tracing", "defmt", "portable-atomic"]` (omitting `core-contracts` and `runtime-checks-off`).
+- **`v0.4.1` test coverage:** **97** workspace unit/integration tests + **17** `trybuild` UI compile-fail tests + **13** doctests.
+
+## Documentation
+
+| Document | Language | Coverage |
+| :--- | :---: | :--- |
+| [DSL & CLI Reference](https://github.com/Veba-n/rattle-contracts/blob/main/docs/dsl-reference.md) | EN | Attributes, variant sugar, `OldCapture`, `external_contract_attrs`, `rattle.toml`, baseline/manifest schemas, CLI flags |
+| [Adoption Cookbook](https://github.com/Veba-n/rattle-contracts/blob/main/docs/adoption-cookbook.md) | EN | Greenfield, 50k-LOC Phase 0–4 migration, `#![no_std]` handlers, `proptest`/`kani`, SARIF CI, Windows/macOS tips |
+| [Architecture & Internals](https://github.com/Veba-n/rattle-contracts/blob/main/docs/architecture.md) | EN | 6-crate diagram, macro lowering, `rattle-ir` FNV-1a & `diff`, scanner/codegen pipeline, security bounds, `rattle-lint` |
+| [Examples Walkthrough](https://github.com/Veba-n/rattle-contracts/blob/main/docs/examples-walkthrough.md) | EN | `bank_account`, `bounded_ring_buffer`, `no_std_sensor`, SARIF `2.1.0` output, nightly `rattle-lint` |
+| [Ecosystem & Migration](https://github.com/Veba-n/rattle-contracts/blob/main/docs/ecosystem-and-migration.md) | EN | Split MSRV matrix, feature matrix, `contracts 0.6.11` migration, `proptest`/`kani`, SARIF workflow |
+| [Türkçe Giriş (`README.tr.md`)](https://github.com/Veba-n/rattle-contracts/blob/main/README.tr.md) | TR | Kurulum, 30 saniyelik örnek, CLI özeti, feature bayrakları ve Türkçe doküman dizini |
+| [Türkçe Dokümantasyon Merkezi](https://github.com/Veba-n/rattle-contracts/blob/main/docs/tr/README.md) | TR | Türkçe rehberler için okuma sırası ve bağlantılar (`dsl-rehberi.md`, `kullanim-tarifleri.md`, `mimari.md`) |
 
 ## Agent Plugin (Antigravity & Claude Code)
 
@@ -162,4 +177,4 @@ sh plugins/rattle-contracts/install.sh both
 
 ## License
 
-Dual-licensed under `MIT OR Apache-2.0`.
+Dual-licensed under `MIT OR Apache-2.0`. See [LICENSE-MIT](https://github.com/Veba-n/rattle-contracts/blob/main/LICENSE-MIT) and [LICENSE-APACHE](https://github.com/Veba-n/rattle-contracts/blob/main/LICENSE-APACHE).

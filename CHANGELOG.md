@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-22
+
+### Added
+- **Runnable doctests & real-world compatibility suite:** Added 13 runnable rustdoc doctests across `rattle-contracts`, `rattle-core`, and `rattle-ir`, plus a 6-test end-to-end integration suite (`real_world_compat.rs`).
+- **Expanded documentation (English & Turkish):** Added deep English guides (`docs/dsl-reference.md`, `docs/adoption-cookbook.md`, `docs/architecture.md`, `docs/examples-walkthrough.md`) and a complete Turkish documentation suite (`README.tr.md`, `docs/tr/*`).
+
+### Fixed
+- `cmd_codegen --root` now passes the target package root when checking `Cargo.toml` for the `rattle-contracts` dependency so external `contracts`/`kani` projects without `rattle-contracts` cleanly skip emitting `Invariant::check_invariant(&__self)`.
+- `manifest_allows_rattle_invariant` now checks `[dev-dependencies]` and `[target.*.dependencies]` even when `[dependencies]` is absent.
+
 ## [0.4.0] - 2026-12-22
 
 ### Added

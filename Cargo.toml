@@ -12,7 +12,7 @@ members = [
 exclude = ["examples/no_std_sensor", "crates/rattle-lint"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -24,10 +24,10 @@ keywords = ["contracts", "dbc", "verification", "macro", "no-std"]
 categories = ["development-tools", "no-std", "rust-patterns"]
 
 [workspace.dependencies]
-rattle-ir = { version = "0.4.0", path = "crates/rattle-ir" }
-rattle-core = { version = "0.4.0", path = "crates/rattle-core", default-features = false }
-rattle-macros = { version = "0.4.0", path = "crates/rattle-macros" }
-rattle-contracts = { version = "0.4.0", path = "crates/rattle-contracts" }
+rattle-ir = { version = "0.4.1", path = "crates/rattle-ir" }
+rattle-core = { version = "0.4.1", path = "crates/rattle-core", default-features = false }
+rattle-macros = { version = "0.4.1", path = "crates/rattle-macros" }
+rattle-contracts = { version = "0.4.1", path = "crates/rattle-contracts" }
 proc-macro2 = "1"
 quote = "1"
 syn = { version = "2", features = ["full", "visit", "visit-mut", "extra-traits"] }
