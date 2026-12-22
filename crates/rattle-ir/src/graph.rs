@@ -3,7 +3,9 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::{ContractItem, ContractManifest, ContractStatus, ItemKind, ParamSpec};
+use crate::manifest::{
+    ContractItem, ContractManifest, ContractStatus, ItemKind, ParamSpec, ProofStatus,
+};
 
 pub const BOUNDARY_MAP_SCHEMA_VERSION: u32 = 1;
 
@@ -53,6 +55,8 @@ pub struct BoundaryNode {
     pub unconstrained_inputs: Vec<String>,
     #[serde(default)]
     pub constrains_output: bool,
+    #[serde(default)]
+    pub proof_status: ProofStatus,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +94,8 @@ pub struct BoundarySummary {
     pub opaque_crossings: usize,
     pub unconstrained_input_items: usize,
     pub unconstrained_output_items: usize,
+    #[serde(default)]
+    pub proved_nodes: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,10 +179,17 @@ pub fn build_boundary_map(manifest: &ContractManifest) -> BoundaryMap {
     let mut opaque_crossings = 0usize;
     let mut unconstrained_input_items = 0usize;
     let mut unconstrained_output_items = 0usize;
+    let mut proved_nodes = 0usize;
 
     for item in &fn_items {
         let entry_guards = item.requires.len() + item.invariants.len();
         let exit_guarantees = item.ensures.len() + item.invariants.len();
+        if matches!(
+            item.proof.status,
+            ProofStatus::Proved | ProofStatus::BoundedProved
+        ) {
+            proved_nodes += 1;
+        }
 
         if item.status == ContractStatus::Contracted {
             if !item.unconstrained_inputs.is_empty() {
@@ -224,6 +237,7 @@ pub fn build_boundary_map(manifest: &ContractManifest) -> BoundaryMap {
             exit_points: item.exit_points,
             unconstrained_inputs: item.unconstrained_inputs.clone(),
             constrains_output: item.constrains_output,
+            proof_status: item.proof.status,
         });
 
         for raw_call in &item.calls {
@@ -287,6 +301,7 @@ pub fn build_boundary_map(manifest: &ContractManifest) -> BoundaryMap {
         opaque_crossings,
         unconstrained_input_items,
         unconstrained_output_items,
+        proved_nodes,
     };
 
     BoundaryMap {
@@ -486,7 +501,7 @@ impl BoundaryMap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manifest::Visibility;
+    use crate::manifest::{ProofInfo, Visibility};
 
     #[test]
     fn maps_unchecked_edges_opaque_crossings_and_io_gaps() {
@@ -528,6 +543,10 @@ mod tests {
             spec_refs: Vec::new(),
             exempt: None,
             body_hash: "aaa".to_owned(),
+            proof: ProofInfo {
+                status: ProofStatus::Proved,
+                ..ProofInfo::default()
+            },
         };
         let uncontracted = ContractItem {
             id: "app::uncontracted".to_owned(),
@@ -552,6 +571,7 @@ mod tests {
             spec_refs: Vec::new(),
             exempt: None,
             body_hash: "bbb".to_owned(),
+            proof: ProofInfo::default(),
         };
         let secret = ContractItem {
             id: "core::secret_op".to_owned(),
@@ -576,6 +596,10 @@ mod tests {
             spec_refs: Vec::new(),
             exempt: None,
             body_hash: "ccc".to_owned(),
+            proof: ProofInfo {
+                status: ProofStatus::BoundedProved,
+                ..ProofInfo::default()
+            },
         };
 
         let manifest = ContractManifest::new(".", vec![caller, uncontracted, secret], 0, 0);
@@ -585,6 +609,30 @@ mod tests {
         assert_eq!(map.summary.opaque_crossings, 1);
         assert_eq!(map.summary.unconstrained_input_items, 1);
         assert_eq!(map.summary.unconstrained_output_items, 1);
+        assert_eq!(map.summary.proved_nodes, 2);
+        let json = map.to_json_pretty().expect("serialize boundary map");
+        let roundtripped: BoundaryMap =
+            serde_json::from_str(&json).expect("roundtrip boundary map");
+        assert_eq!(roundtripped, map);
+        assert_eq!(roundtripped.summary.proved_nodes, 2);
+        assert_eq!(
+            roundtripped
+                .nodes
+                .iter()
+                .find(|n| n.id == "app::outer")
+                .expect("outer node")
+                .proof_status,
+            ProofStatus::Proved
+        );
+        assert_eq!(
+            roundtripped
+                .nodes
+                .iter()
+                .find(|n| n.id == "core::secret_op")
+                .expect("secret node")
+                .proof_status,
+            ProofStatus::BoundedProved
+        );
         let mm = map.to_mermaid();
         assert!(mm.contains("flowchart LR"));
         assert!(mm.contains("UNCHECKED"));
@@ -618,6 +666,7 @@ mod tests {
             spec_refs: Vec::new(),
             exempt: None,
             body_hash: "000".to_owned(),
+            proof: ProofInfo::default(),
         };
         let map = build_boundary_map(&ContractManifest::new(".", vec![evil], 0, 0));
         let mm = map.to_mermaid();

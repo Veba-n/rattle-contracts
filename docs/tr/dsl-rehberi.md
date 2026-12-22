@@ -2,7 +2,7 @@
 
 # DSL, Yapılandırma (`rattle.toml`) ve CLI Başvuru Rehberi
 
-`rattle-contracts` (`v0.4.1`) için tüm proc-macro özniteliklerinin, ifade operatörlerinin, saflık ve suistimal (anti-gaming) kurallarının, `rattle.toml` / `rattle-baseline.json` şemalarının ve `cargo rattle-contracts` CLI alt komutlarının eksiksiz başvuru kaynağı.
+`rattle-contracts` (`v0.5.0`) için tüm proc-macro özniteliklerinin, ifade operatörlerinin, Mod A `#[cfg(kani)]` biçimsel doğrulama indirgemesinin, saflık/anti-gaming kurallarının, `rattle.toml` (`[policy]`, `[ratchet]`, `[paths]`, `[verify]`) / `ProofStatus` / `rattle-baseline.json` şemalarının ve `cargo rattle-contracts` CLI alt komutlarının eksiksiz başvuru kaynağı.
 
 ---
 
@@ -59,6 +59,13 @@ Bir işlev veya metot üzerinde birden fazla `#[requires]`, `#[ensures]`, `#[inv
   4. Çıkış kontrolleri: `ensures` (ve `*_ensures`) ile çıkış `invariant` koşulları değerlendirilir.
 - **`#[exempt]` önceliği:** `#[exempt(...)]` özniteliği `impl` düzeyindeki `#[invariant]` tarafından tanınır ve metodu otomatik değişmez sarmalamasından muaf tutar.
 - **Koşullu öznitelikler (`#[cfg_attr]`):** `#[cfg_attr(debug_assertions, requires(...))]` veya `#[cfg_attr(test, requires(...))]` kullanıldığında hem derleyici hem de `cargo-rattle-contracts` iç yan tümceyi tanır.
+
+### Mod A `#[cfg(kani)]` Biçimsel Doğrulama İndirgemesi (`kani` Feature'ı)
+
+`rattle-contracts` / `rattle-macros` üzerinde `kani` Cargo feature'ı etkinleştirilip `#[cfg(kani)]` altında derlendiğinde (örneğin `cargo kani --features kani` veya `cargo rattle-contracts verify`):
+- **Ön koşullar (`requires`, giriş `invariant`):** `::kani::assume(expr)` biçimine indirgenir.
+- **Son koşullar (`ensures`, `*_ensures`, çıkış `invariant`) ve `#[loop_invariant]`:** `::kani::assert(expr, ...)` biçimine indirgenerek CBMC tarafından açma sınırı (`--unwind`) dahilindeki tüm yollar üzerinde doğrulanır.
+- **Boşuna kanıt (vacuity) erişilebilirlik sondası:** Çıkış kontrollerinde `::kani::cover!(true, "rattle_post_reachable")` yayılır; böylece çelişkili/erişilemez ön koşullar yüzünden son koşulun hiç sınanmadan geçmesi (`ProofStatus::Vacuous`) yakalanır.
 
 ---
 
@@ -165,6 +172,36 @@ Tüm alanlar `#[serde(default)]` kullanır ve isteğe bağlıdır.
 | `include` | `Vec<String>` | `["src/**/*.rs"]` | Taranacak Rust dosyalarının glob kalıpları. Çoklu crate workspace kökünde `["crates/*/src/**/*.rs"]` kullanın. |
 | `exclude` | `Vec<String>` | `["target/**", "**/tests/**", "**/benches/**", "**/examples/**"]` | Taramadan hariç tutulan glob kalıpları (`#[cfg(test)]` modülleri de otomatik atlanır). |
 
+### `[verify]`
+
+| Anahtar | Tür | Varsayılan | Açıklama |
+| :--- | :--- | :--- | :--- |
+| `backend` | `"kani"` | `"kani"` | `cargo rattle-contracts verify` tarafından çalıştırılan biçimsel doğrulama arka ucu. |
+| `harness_path` | `PathBuf` | `"tests/rattle_kani.rs"` | Üretilen `#[cfg(kani)]` doğrulama koşumlarının yazılacağı dosya yolu. |
+| `cache_path` | `PathBuf` | `"target/rattle-proof-cache.json"` | Geçişli (transitive) FNV-1a kanıt önbelleği dosya yolu. |
+| `unwind` | `Option<u32>` | `None` | Varsayılan CBMC döngü/özyineleme açma sınırı (`--default-unwind`). |
+| `timeout_secs` | `u64` | `120` | Koşum başına saniye cinsinden zaman aşımı sınırı. |
+| `require_proved` | `bool` | `false` | Kapsamdaki öğeler `proved` (veya `--allow-bounded` ile `bounded_proved`) değilse hata verir. |
+| `arbitrary` | `bool` | `false` | Özel parametre türleri için `kani::any::<T>()` geri dönüş stratejisini açar. |
+| `type_bindings` | `BTreeMap<String, String>` | `{}` | Varsayılan genel (generic) tür bağlamaları (ör. `type_bindings = { T = "u32" }`). |
+| `kani_bin` | `Option<PathBuf>` | `None` | `PATH` yerine kullanılacak açık `cargo-kani` / `kani` çalıştırılabilir dosya yolu. |
+
+---
+
+## `ProofStatus` ve Manifest Kanıt Alanları (`schema_version = 1`)
+
+`contracts-manifest.json` içindeki her `ContractItem` isteğe bağlı `proof: ProofInfo` bloğu taşır (`not_checked` varsayılanındayken serileştirmede atlanır) ve `ManifestSummary` kanıt sayaçlarını özetler:
+
+| `ProofStatus` (JSON / snake_case) | Anlamı | Kapı Davranışı (`--require-proved`) |
+| :--- | :--- | :--- |
+| `not_checked` | Henüz biçimsel doğrulama sonucu yok (`v0.3`/`v0.4` manifestleri için varsayılan). | `--require-proved` ile başarısız olur. |
+| `proved` | Sınırsız Kani doğrulaması ve `rattle_post_reachable` erişim sondası geçti. | Geçer. |
+| `bounded_proved` | Doğrulama yalnızca açık bir `--unwind` açma sınırı altında geçti. | `--allow-bounded` verilmedikçe başarısız olur. |
+| `counterexample` | Çözücü, sözleşmeyi ihlal eden somut bir karşı örnek buldu. | Her zaman başarısız olur. |
+| `inconclusive` | Çözücü zaman aşımına uğradı, hata verdi veya belirsiz sonuç döndürdü. | `--require-proved` ile başarısız olur. |
+| `vacuous` | `kani::cover!("rattle_post_reachable")` erişilemez kaldı (çelişkili `requires` veya ölü son koşul). | `--require-proved` ile başarısız olur. |
+| `skipped` | Öğe atlandı (desteklenmeyen imza, `async`/`unsafe` veya yapıcı eksikliği). | Kapsamdaki öğeler için `--require-proved` başarısız olur. |
+
 ---
 
 ## `rattle-baseline.json` Biçimi
@@ -211,9 +248,30 @@ Sözleşme kapsamını, istisna hijyenini, totoloji, saflık ve `#![opaque]` kur
 - `--changed-since <GIT_REF>` — yalnızca `<git-ref>...HEAD` farkındaki ve çalışma ağacındaki değişmiş `.rs` dosyalarını tarar
 - `--format <text|json|github|sarif>` (varsayılan `text`) — `sarif` çıktısı `uriBaseId: "%SRCROOT%"` ile SARIF `2.1.0` üretir
 - `--manifest <PATH>` — aynı anda deterministik `contracts-manifest.json` yazar
+- `--manifest-in <PATH>` — önceden `verify` ile üretilmiş bir manifestteki `ProofStatus` alanlarını yükler
 - `--deny-unchecked-calls` — sözleşmeli bir işlev sözleşmesiz (`missing`) bir işlevi çağırırsa hata üretir
 - `--warn-io-gaps` — `requires`/`ensures` tarafından kısıtlanmayan girdi ve çıktılar için uyarı verir
 - `--warn-opaque-entries` — opak olmayan işlevler `#[opaque]` sınırlarına girdiğinde uyarı verir
+- `--require-proved` — `--manifest-in` / `--manifest` içindeki sözleşmeli öğeler `ProofStatus::Proved` değilse çıkış kodu `1` verir (`proof_required`, baseline ile bastırılamaz)
+- `--allow-bounded` — `--require-proved` etkinken `ProofStatus::BoundedProved` durumuna da izin verir
+
+#### `verify`
+Biçimsel doğrulama arka ucunu (`kani`) çalıştırır, geçişli FNV-1a anahtarlarıyla sonuçları önbellekler, manifest `ProofStatus` alanlarını günceller ve `--require-proved` kapısını uygular.
+- `--root <PATH>` (varsayılan `.`)
+- `--config <PATH>` — açık `rattle.toml` yolu
+- `--backend <BACKEND>` — doğrulama arka ucu (`kani`, varsayılan `[verify].backend`)
+- `--manifest <PATH>` — öğe bazlı `ProofStatus` ve özet kanıt sayaçlarıyla manifest JSON dosyasını okur/yazar
+- `--unwind <N>` — açık CBMC döngü/özyineleme açma sınırı (geçen kanıtları `bounded_proved` olarak sınıflandırır)
+- `--timeout-secs <SECS>` — koşum başına saniye cinsinden zaman aşımı (varsayılan `120`)
+- `--no-cache` — `[verify].cache_path` önbelleğini atlayıp tüm koşumları yeniden çalıştırır
+- `--require-proved` — kapsamdaki sözleşmeli öğelerden herhangi biri `proved` değilse çıkış kodu `1` verir
+- `--allow-bounded` — `--require-proved` etkinken `bounded_proved` durumuna izin verir
+- `--include-private` — üretilen koşumlara ve doğrulama kapsamına özel (`private`) işlevleri de ekler
+- `--arbitrary` — özel parametre türleri için `kani::any::<T>()` geri dönüşünü etkinleştirir
+- `--type-binding <PARAM=TYPE>` — genel tür parametresini somut türe bağlar (tekrarlanabilir)
+- `--format <text|json|github|sarif>` — tanılama çıktı biçimi
+- `-o, --output <PATH>` — üretilen `#[cfg(kani)]` koşumlarının yazılacağı yol (varsayılan `[verify].harness_path`)
+- `--kani-bin <PATH>` — `cargo-kani` / `kani` çalıştırılabilir dosya yolunu geçersiz kılar
 
 #### `map`
 Çalışma alanı genelinde girdi/çıktı/sınır çağrı grafiği üretir.
@@ -234,7 +292,7 @@ Deterministik sıralı `contracts-manifest.json` (`schema_version = 1`) üretir.
 - `-o, --output <PATH>` (varsayılan `contracts-manifest.json`)
 
 #### `diff`
-PR incelemesi için iki `contracts-manifest.json` anlık görüntüsünü karşılaştırır (`ContractAdded`, `ContractRemoved`, `PreconditionChanged`, `PostconditionChanged`, `InvariantChanged`, `ImplOnlyChanged` vb.).
+PR incelemesi için iki `contracts-manifest.json` anlık görüntüsünü karşılaştırır (`ContractAdded`, `ContractRemoved`, `PreconditionChanged`, `PostconditionChanged`, `InvariantChanged`, `ImplOnlyChanged`, `ProofStatusChanged` vb.).
 - `<OLD> <NEW>` — eski ve yeni manifest JSON dosyalarının konumsal yolları
 - `--format <md|json>` (varsayılan `md`)
 - `--fail-on-removed` — `has_removed_contracts == true` ise çıkış kodu `1` ile sonlanır

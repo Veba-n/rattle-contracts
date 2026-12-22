@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-plugin.json",
   "name": "rattle-contracts",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Design-by-Contract workflow for Rust (libs MSRV 1.71+, CLI 1.88+) using rattle-contracts and cargo-rattle-contracts.",
   "author": {
     "name": "Veba-n",

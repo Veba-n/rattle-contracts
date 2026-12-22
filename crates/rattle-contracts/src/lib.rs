@@ -107,6 +107,7 @@
 //! | `log` / `tracing` / `defmt` | No | Emits structured violation diagnostics via the chosen backend |
 //! | `portable-atomic` | No | Pointer-atomics fallback for `custom-handler` on targets without native atomics |
 //! | `core-contracts` | No | Nightly-only emission of `core::contracts` hooks |
+//! | `kani` | No | Emits dual `#[cfg(kani)]` (`kani::assume` / `kani::assert`) and runtime checks |
 //!
 //! # Further Documentation
 //!
@@ -198,6 +199,74 @@ pub mod prelude {
 ///
 /// rattle_contracts::loop_check!(idx == limit);
 /// ```
+#[cfg(feature = "kani")]
+#[macro_export]
+macro_rules! loop_check {
+    ($expr:expr $(,)?) => {{
+        #[allow(unknown_lints, unexpected_cfgs)]
+        {
+            #[cfg(kani)]
+            {
+                kani::assert(
+                    $expr,
+                    ::core::concat!("rattle loop_invariant failed: ", ::core::stringify!($expr)),
+                );
+            }
+            #[cfg(not(kani))]
+            if $crate::__core::CHECKS_ENABLED && !($expr) {
+                $crate::__core::handle_violation($crate::__core::ContractViolation {
+                    kind: $crate::__core::ClauseKind::LoopInvariant,
+                    function: ::core::module_path!(),
+                    file: ::core::file!(),
+                    line: ::core::line!(),
+                    column: ::core::column!(),
+                    expression: ::core::stringify!($expr),
+                    message: ::core::option::Option::None,
+                });
+            }
+        }
+    }};
+    ($expr:expr, $msg:expr $(,)?) => {{
+        #[allow(unknown_lints, unexpected_cfgs)]
+        {
+            #[cfg(kani)]
+            {
+                kani::assert($expr, $msg);
+            }
+            #[cfg(not(kani))]
+            if $crate::__core::CHECKS_ENABLED && !($expr) {
+                $crate::__core::handle_violation($crate::__core::ContractViolation {
+                    kind: $crate::__core::ClauseKind::LoopInvariant,
+                    function: ::core::module_path!(),
+                    file: ::core::file!(),
+                    line: ::core::line!(),
+                    column: ::core::column!(),
+                    expression: ::core::stringify!($expr),
+                    message: ::core::option::Option::Some($msg),
+                });
+            }
+        }
+    }};
+}
+
+/// Checks a loop invariant inside a standalone (uncontracted) loop.
+///
+/// Inside functions annotated with `#[contract]`, `#[requires]`, or `#[ensures]`,
+/// prefer `#[loop_invariant(...)]`. Use `loop_check!` when you want an inline
+/// loop invariant without a surrounding function contract.
+///
+/// ```rust
+/// let mut idx = 0usize;
+/// let limit = 4usize;
+///
+/// while idx < limit {
+///     rattle_contracts::loop_check!(idx < limit, "index remains in bounds");
+///     idx += 1;
+/// }
+///
+/// rattle_contracts::loop_check!(idx == limit);
+/// ```
+#[cfg(not(feature = "kani"))]
 #[macro_export]
 macro_rules! loop_check {
     ($expr:expr $(, $msg:expr)? $(,)?) => {

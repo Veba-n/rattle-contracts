@@ -1,6 +1,6 @@
 # `rattle-contracts` Agent Plugin (Antigravity & Claude Code)
 
-One-unit skill and rule bundle for driving [`rattle-contracts`](https://github.com/Veba-n/rattle-contracts) (`v0.4.1`) inside AI coding agents.
+One-unit skill and rule bundle for driving [`rattle-contracts`](https://github.com/Veba-n/rattle-contracts) (`v0.5.0`) inside AI coding agents.
 
 ## Claude Code (Marketplace Install)
 
@@ -23,6 +23,6 @@ sh plugins/rattle-contracts/install.sh both          # default
 
 - `plugin.json` — Antigravity plugin manifest
 - `.claude-plugin/plugin.json` — Claude Code plugin manifest
-- `skills/rattle-contracts/SKILL.md` — shared workflow skill (`init`, `baseline`, `check`, `map`, `diff`, `proptest`, `kani`, DSL rules)
+- `skills/rattle-contracts/SKILL.md` — shared workflow skill (`init`, `baseline`, `check`, `verify`, `map`, `diff`, `proptest`, `kani`, DSL rules)
 - `rules/AGENTS.md` — always-on Antigravity guardrails when enabled (active only in Rust repos using `rattle-contracts` / `rattle.toml`)
 - `install.sh` — POSIX installer with zero external dependencies

@@ -1,6 +1,6 @@
 # DSL, Configuration & CLI Reference
 
-Complete reference for `rattle-contracts` (`0.4.1`) attributes, expression operators, static purity/anti-gaming checks, `rattle.toml` configuration, manifest/baseline schemas, and `cargo rattle-contracts` CLI flags.
+Complete reference for `rattle-contracts` (`0.5.0`) attributes, expression operators, Mode A `#[cfg(kani)]` formal verification lowering, static purity/anti-gaming checks, `rattle.toml` configuration (`[policy]`, `[ratchet]`, `[paths]`, `[verify]`), manifest/`ProofStatus`/baseline schemas, and `cargo rattle-contracts` CLI flags.
 
 ---
 
@@ -68,6 +68,13 @@ Stacked attributes on the same function (`#[requires(...)]`, `#[ensures(...)]`, 
    - Methods taking `self` by value check `Invariant::check_invariant(&self)` on entry.
    - Associated constructors returning `Self`, `Option<Self>`, or `Result<Self, _>` check the invariant on exit (unwrapping `Some`/`Ok`).
    - `const fn` methods and methods annotated with `#[exempt(...)]` are skipped.
+
+### Mode A `#[cfg(kani)]` Formal Verification Lowering (`kani` Feature)
+
+When the `kani` Cargo feature is enabled on `rattle-contracts` / `rattle-macros` and compiled under `#[cfg(kani)]` (for example via `cargo kani --features kani` or `cargo rattle-contracts verify`):
+- **Preconditions (`requires`, entry type/function `invariant`):** Lowered to `::kani::assume(expr)` (assuming entry contracts when verifying a function body or contract boundary).
+- **Postconditions (`ensures`, `*_ensures`, exit type/function `invariant`) and `#[loop_invariant]`:** Lowered to `::kani::assert(expr, ...)` so CBMC verifies every path up to the configured unwind bound.
+- **Anti-vacuity reachability probe:** Exit checks emit `::kani::cover!(true, "rattle_post_reachable")` (or equivalent post-state cover probe) so Kani detects vacuously-true contracts caused by contradictory or unreachable preconditions (`ProofStatus::Vacuous`).
 
 ---
 
@@ -159,6 +166,20 @@ All fields use `#[serde(default)]` and are optional.
 | `include` | `Vec<String>` | `["src/**/*.rs"]` | Glob patterns of Rust files to scan. Use `["crates/*/src/**/*.rs"]` at workspace roots. |
 | `exclude` | `Vec<String>` | `["target/**", "**/tests/**", "**/benches/**", "**/examples/**"]` | Glob patterns excluded from scanning (`#[cfg(test)]` modules are also skipped). |
 
+### `[verify]`
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `backend` | `"kani"` | `"kani"` | Formal verification backend invoked by `cargo rattle-contracts verify`. |
+| `harness_path` | `PathBuf` | `"tests/rattle_kani.rs"` | Path where generated `#[cfg(kani)]` verification harnesses are written. |
+| `cache_path` | `PathBuf` | `"target/rattle-proof-cache.json"` | Path to the transitive FNV-1a proof cache file. |
+| `unwind` | `Option<u32>` | `None` | Optional default CBMC loop/recursion unwind bound (`--default-unwind`). |
+| `timeout_secs` | `u64` | `120` | Per-harness verification timeout in seconds. |
+| `require_proved` | `bool` | `false` | Fail `verify` (and `check` when enabled) unless items achieve `proved` (or `bounded_proved` with `--allow-bounded`). |
+| `arbitrary` | `bool` | `false` | Enable `kani::any::<T>()` fallback for custom parameter types during harness generation. |
+| `type_bindings` | `BTreeMap<String, String>` | `{}` | Default generic type bindings (e.g., `type_bindings = { T = "u32" }`). |
+| `kani_bin` | `Option<PathBuf>` | `None` | Explicit path to the `cargo-kani` / `kani` binary when overriding `PATH` discovery. |
+
 ### `#[cfg_attr]` & `external_contract_attrs` Matching Rules
 
 When scanning source files, `cargo-rattle-contracts` normalizes both `#[cfg_attr(...)]` and external contract attributes:
@@ -176,7 +197,21 @@ When scanning source files, `cargo-rattle-contracts` normalizes both `#[cfg_attr
 
 ## Manifest, Baseline & Boundary Map Schemas (`schema_version = 1`)
 
-All JSON artifacts produced by `rattle-ir` and `cargo-rattle-contracts` carry `"schema_version": 1` and validate versions strictly via `validate_schema_version` (empty `{}` or unsupported versions are rejected). Optional fields use `#[serde(default)]` for forward/backward compatibility across `0.3.x` and `0.4.x` `schema_version = 1` tools.
+All JSON artifacts produced by `rattle-ir` and `cargo-rattle-contracts` carry `"schema_version": 1` and validate versions strictly via `validate_schema_version` (empty `{}` or unsupported versions are rejected). Optional fields use `#[serde(default)]` for forward/backward compatibility across `0.3.x`, `0.4.x`, and `0.5.0` `schema_version = 1` tools.
+
+### `ProofStatus` & Manifest Proof Metadata
+
+`ContractItem` in `contracts-manifest.json` carries an optional `proof: ProofInfo` block (omitted during serialization when at its `not_checked` default) and `ManifestSummary` tracks proof counts:
+
+| `ProofStatus` (JSON / snake_case) | Meaning | Gate Behavior (`--require-proved`) |
+| :--- | :--- | :--- |
+| `not_checked` | No formal verification result recorded (default for `v0.3`/`v0.4` manifests). | Fails `--require-proved`. |
+| `proved` | Unbounded Kani verification succeeded with reachable postcondition cover (`rattle_post_reachable`). | Passes. |
+| `bounded_proved` | Verification succeeded only under an explicit `--unwind` loop/recursion bound. | Fails `--require-proved` unless `--allow-bounded` is passed. |
+| `counterexample` | Solver found a concrete counterexample violating an assertion/contract. | Always fails. |
+| `inconclusive` | Solver timed out, errored, or returned an unknown result. | Fails `--require-proved`. |
+| `vacuous` | `kani::cover!("rattle_post_reachable")` was unreachable (unsatisfiable `requires` or dead postcondition). | Fails `--require-proved` (vacuous proof rejected). |
+| `skipped` | Item was intentionally skipped (e.g., unsupported signature, `async`/`unsafe`, or no constructor). | Fails `--require-proved` when in scope. |
 
 ### `rattle-baseline.json` Format & Ratchet Lifecycle
 
@@ -206,7 +241,7 @@ All JSON artifacts produced by `rattle-ir` and `cargo-rattle-contracts` carry `"
 - **`text`:** Lists each node (`id`, `file:line`, `req`, `ens`, `exits`, `out`) followed by `summary: nodes=... edges=... unchecked_edges=... opaque_crossings=... unconstrained_inputs=... unconstrained_outputs=...`.
 - **`mermaid`:** Emits `flowchart LR` with node IDs hashed by 6-char FNV-1a suffixes, `[OPAQUE]` tags, `(CONTRACTED)` / `(EXEMPT)` / `(MISSING)` / `(LOCAL)` labels, and `-->` edges (`-.->|UNCHECKED|` for unchecked boundaries, `==>|OPAQUE|` for opaque crossings).
 - **`dot`:** Emits `digraph rattle_boundaries { rankdir=LR; ... }` with status colors (`darkgreen`, `gray40`, `crimson`, `steelblue`) and dashed/bold boundary edges.
-- **`json`:** Emits the full `BoundaryMap`: `schema_version`, `nodes` (`id`, `file`, `line`, `status`, `opaque`, `inputs`, `output_ty`, `entry_guards`, `exit_guarantees`, `exit_points`, `unconstrained_inputs`, `constrains_output`), `edges` (`caller`, `callee`, `callee_resolved`, `callee_status`, `crosses_opaque`, `unchecked_boundary`), `findings` (`uncontracted_callee`, `unconstrained_input`, `unconstrained_output`, `opaque_boundary_entry`), and `summary`.
+- **`json`:** Emits the full `BoundaryMap`: `schema_version`, `nodes` (`id`, `file`, `line`, `status`, `proof_status`, `opaque`, `inputs`, `output_ty`, `entry_guards`, `exit_guarantees`, `exit_points`, `unconstrained_inputs`, `constrains_output`), `edges` (`caller`, `callee`, `callee_resolved`, `callee_status`, `crosses_opaque`, `unchecked_boundary`), `findings` (`uncontracted_callee`, `unconstrained_input`, `unconstrained_output`, `opaque_boundary_entry`), and `summary` (including `proved_nodes`).
 
 ---
 
@@ -231,9 +266,30 @@ Enforces contract coverage, exemption hygiene, tautology, purity, and opaque rul
 - `--changed-since <GIT_REF>` — scan only `.rs` files changed relative to `<git-ref>...HEAD` plus working tree changes
 - `--format <text|json|github|sarif>` (default `text`) — SARIF outputs `2.1.0` with `uriBaseId: "%SRCROOT%"`
 - `--manifest <PATH>` — also write deterministic `contracts-manifest.json`
+- `--manifest-in <PATH>` — load precomputed `ProofStatus` entries from a `verify` manifest
 - `--deny-unchecked-calls` — error when contracted functions call uncontracted (`missing`) functions
 - `--warn-io-gaps` — warn on inputs/outputs unconstrained by `requires`/`ensures`
 - `--warn-opaque-entries` — warn when non-opaque functions call `#[opaque]` boundaries
+- `--require-proved` — fail (`exit 1`) unless contracted items in `--manifest-in` / `--manifest` have `ProofStatus::Proved` (non-baselined `proof_required` error)
+- `--allow-bounded` — permit `ProofStatus::BoundedProved` alongside `Proved` when `--require-proved` is active
+
+#### `verify`
+Runs the formal verification backend (`kani`), caches proofs via transitive FNV-1a keys, updates manifest `ProofStatus`, and optionally enforces `--require-proved`.
+- `--root <PATH>` (default `.`)
+- `--config <PATH>` — explicit `rattle.toml` path
+- `--backend <BACKEND>` — verification backend (`kani`, defaults to `[verify].backend`)
+- `--manifest <PATH>` — read/write manifest JSON populated with per-item `ProofStatus` and summary proof counts
+- `--unwind <N>` — explicit CBMC loop/recursion unwind bound (classifies passing proofs as `bounded_proved`)
+- `--timeout-secs <SECS>` — per-harness timeout in seconds (default `120`)
+- `--no-cache` — bypass `[verify].cache_path` and re-run verification for all harnesses
+- `--require-proved` — exit `1` if any in-scope contracted item is not `proved`
+- `--allow-bounded` — permit `bounded_proved` when `--require-proved` is active
+- `--include-private` — include private functions in generated harnesses and verification scope
+- `--arbitrary` — fall back to `kani::any::<T>()` for custom parameter types
+- `--type-binding <PARAM=TYPE>` — bind generic type parameter to a concrete type (repeatable)
+- `--format <text|json|github|sarif>` — diagnostic output format
+- `-o, --output <PATH>` — write generated `#[cfg(kani)]` harnesses to file (defaults to `[verify].harness_path`)
+- `--kani-bin <PATH>` — override `cargo-kani` / `kani` executable path
 
 #### `map`
 Builds an input/output/boundary call graph across the workspace.
@@ -254,7 +310,7 @@ Emits a deterministic sorted `contracts-manifest.json` (`schema_version = 1`).
 - `-o, --output <PATH>` (default `contracts-manifest.json`)
 
 #### `diff`
-Compares two `contracts-manifest.json` snapshots for PR review (`Added`, `Removed`, `ContractChanged`, `ImplOnlyChanged`, etc.).
+Compares two `contracts-manifest.json` snapshots for PR review (`ContractAdded`, `ContractRemoved`, `PreconditionChanged`, `PostconditionChanged`, `InvariantChanged`, `ImplOnlyChanged`, `ProofStatusChanged`, etc.).
 - `<OLD> <NEW>` — positional paths to old and new manifest JSON files
 - `--format <md|json>` (default `md`)
 - `--fail-on-removed` — exit `1` if `has_removed_contracts` is `true`

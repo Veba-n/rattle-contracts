@@ -1,6 +1,6 @@
 # Architecture & Internals
 
-Technical reference for the `rattle-contracts` (`0.4.1`) workspace: crate layering, proc-macro lowering, `rattle-ir` canonical data model, static scanner & codegen pipelines, security invariants, and the nightly `rattle-lint` HIR/Ty companion.
+Technical reference for the `rattle-contracts` (`0.5.0`) workspace: crate layering, proc-macro & Mode A `#[cfg(kani)]` lowering, `rattle-ir` canonical data model (`ProofStatus`, FNV-1a, `diff`, `BoundaryMap`), static scanner/codegen/`verify` pipelines with transitive proof caching, security invariants, and the nightly `rattle-lint` HIR/Ty companion.
 
 ---
 
@@ -96,9 +96,14 @@ Early `return` statements inside a contracted function body must still pass thro
 
 - **`unsafe fn` (Edition 2021 preservation):** In Rust 2021 (and with `unsafe_op_in_unsafe_fn`), moving an `unsafe fn` body into a closure or `async` block loses the enclosing `unsafe` context and triggers `E0133`. When `item_fn.sig.unsafety.is_some()`, `lower.rs` wraps the original body as `#[allow(unused_unsafe)] unsafe #original_block` inside the closure or `async` block.
 - **`async fn`:** Sync `__rattle_call_once` cannot await, so `async fn` lowers to `let ret #ret_ty_annot = async { #original_block }.await;`, binding `ret` to the awaited `Output` (not the outer `Future`).
-- **`core-contracts` bridge:** When `--features core-contracts` is active, `lower.rs` emits `#[::core::contracts::requires(#expr)]` and `#[::core::contracts::ensures(|ret| #ens_expr)]`. Two guards apply:
-  1. Clauses containing `old(...)` are excluded from `::core::contracts::ensures` (only checked by Rattle's runtime wrapper).
-  2. `async fn` never emits `#[::core::contracts::ensures(|ret| ...)]`, because `core::contracts::ensures` sees `ret` as `impl Future` rather than the awaited `Output`.
+- **Nightly `core-contracts` & Mode A `kani` bridges:**
+  - When `--features core-contracts` is active, `lower.rs` emits `#[::core::contracts::requires(#expr)]` and `#[::core::contracts::ensures(|ret| #ens_expr)]`. Two guards apply:
+    1. Clauses containing `old(...)` are excluded from `::core::contracts::ensures` (only checked by Rattle's runtime wrapper).
+    2. `async fn` never emits `#[::core::contracts::ensures(|ret| ...)]`, because `core::contracts::ensures` sees `ret` as `impl Future` rather than the awaited `Output`.
+  - When `--features kani` is active, `lower.rs` emits Mode A `#[cfg(kani)]` instrumentation alongside runtime checks (`#[cfg(not(kani))]` retains runtime dispatch):
+    1. `requires(...)` and entry `invariant` checks emit `::kani::assume(...)`.
+    2. `ensures(...)`, `*_ensures(...)`, exit `invariant` checks, and `#[loop_invariant]` emit `::kani::assert(...)`.
+    3. Exit checks emit `::kani::cover!(true, "rattle_post_reachable")` as an anti-vacuity reachability probe so unsatisfiable preconditions cannot silently pass as `proved`.
 
 ### 2.6 `CHECKS_ENABLED` Precedence & `handle_violation` Dispatch
 
@@ -129,9 +134,9 @@ On targets without `target_has_atomic = "ptr"` (such as `thumbv6m-none-eabi`), `
 
 ### 3.1 `ContractManifest` & `schema_version = 1` Compatibility
 
-`MANIFEST_SCHEMA_VERSION` is `1`. Every `ContractManifest` records `schema_version`, `workspace_root`, deterministically sorted `items` (sorted by `(id, file, line, kind)`), and computed `summary` (`total_checked`, `contracted`, `exempt`, `missing`, `coverage_pct`, `tautology_warnings`, `opaque_violations`).
+`MANIFEST_SCHEMA_VERSION` is `1`. Every `ContractManifest` records `schema_version`, `workspace_root`, deterministically sorted `items` (sorted by `(id, file, line, kind)`), and computed `summary` (`total_checked`, `contracted`, `exempt`, `missing`, `coverage_pct`, `tautology_warnings`, `opaque_violations`, plus proof counts). Each `ContractItem` also carries `proof: ProofInfo` (`status: ProofStatus` among `not_checked`, `proved`, `bounded_proved`, `counterexample`, `inconclusive`, `vacuous`, `skipped`), omitted when at its `not_checked` default.
 
-- **Forward/backward compatibility:** `ContractItem`, `ParamSpec`, `ExemptionInfo`, `ManifestSummary`, and `ContractManifest` use `#[serde(default)]` on optional fields (such as `generics`, `inputs`, `calls`, `unconstrained_inputs`, `constrains_output`, `exit_points`, `requires`, `ensures`, `invariants`, `loop_invariants`, `spec_refs`, `exempt`), so older minimal `schema_version = 1` manifests (e.g., `v0.3.0` manifests lacking `generics`) deserialize cleanly.
+- **Forward/backward compatibility:** `ContractItem`, `ParamSpec`, `ExemptionInfo`, `ProofInfo`, `ManifestSummary`, and `ContractManifest` use `#[serde(default)]` on optional fields (such as `generics`, `inputs`, `calls`, `unconstrained_inputs`, `constrains_output`, `exit_points`, `requires`, `ensures`, `invariants`, `loop_invariants`, `spec_refs`, `exempt`, `proof`), so older minimal `schema_version = 1` manifests (e.g., `v0.3.0`/`v0.4.x` manifests lacking `generics` or `proof`) deserialize cleanly.
 - **Strict version gate:** `ContractManifest::from_json` runs `validate_schema_version(manifest.schema_version, 1, "manifest")`, rejecting `{}` (`schema_version 0`) or unknown versions (`99`) with an explicit error.
 
 ### 3.2 Deterministic 64-Bit FNV-1a Body Hashing
@@ -150,14 +155,15 @@ On targets without `target_has_atomic = "ptr"` (such as `thumbv6m-none-eabi`), `
 | Clause vector changes on contracted item | `PreconditionChanged`, `PostconditionChanged`, `InvariantChanged`, `LoopInvariantChanged`, `SpecRefChanged` |
 | Exemption changes | `ExemptionAdded`, `ExemptionRemoved`, `ExemptionReasonChanged` |
 | `opaque` flag toggled | `OpaqueBoundaryChanged` |
+| `proof.status` changed (excluding newly added `NotChecked`) | `ProofStatusChanged` |
 | **Zero contract/exempt/opaque changes**, `old.body_hash != new.body_hash` | **`ImplOnlyChanged`** |
 
 ### 3.4 `BoundaryMap`
 
 `build_boundary_map(manifest)` (`BOUNDARY_MAP_SCHEMA_VERSION = 1`) constructs a caller/callee & I/O graph over function-like items (`Fn`, `Method`, `TraitMethod`):
-- **Nodes (`BoundaryNode`):** Status, `opaque` flag, `inputs`, `output_ty`, `entry_guards`, `exit_guarantees`, `exit_points`, `unconstrained_inputs`, `constrains_output`.
+- **Nodes (`BoundaryNode`):** Status, `proof_status` (`ProofStatus`), `opaque` flag, `inputs`, `output_ty`, `entry_guards`, `exit_guarantees`, `exit_points`, `unconstrained_inputs`, `constrains_output`.
 - **Edges (`BoundaryEdge`):** Resolves `calls` via exact ID first, then unique short name, preferring same-file or same-module candidates on collisions. Flags `unchecked_boundary` (contracted caller invokes resolved `Missing` callee) and `crosses_opaque` (non-opaque caller enters an `opaque` callee).
-- **Findings (`BoundaryFinding`):** `uncontracted_callee`, `unconstrained_input`, `unconstrained_output`, `opaque_boundary_entry`.
+- **Findings (`BoundaryFinding`):** `uncontracted_callee`, `unconstrained_input`, `unconstrained_output`, `opaque_boundary_entry` (with `BoundarySummary::proved_nodes` counting `proved` + `bounded_proved`).
 
 ---
 
@@ -194,6 +200,14 @@ Only changed `.rs` files matching `[paths]` are rescanned.
 - **Constructor-backed methods:** Indexes public constructors (`new`, `with_capacity`, `default`) returning `Self`, `Option<Self>`, or `Result<Self, _>`, assumes constructor `requires(...)`, unwraps `Some`/`Ok` (returning `Ok(())` or `kani::assume` on `None`/`Err`), calls `&self`/`&mut self` methods, and asserts exit guarantees.
 - **`check_invariant` dependency guard:** `manifest_allows_rattle_invariant` checks `<workspace_root>/Cargo.toml` `[dependencies]`, `[dev-dependencies]`, and `[target.*.dependencies]` for `rattle-contracts`. If present, emits `::rattle_contracts::Invariant::check_invariant(&__self)`; if absent (e.g., pure `external_contract_attrs` crates), emits a `// NOTE: skipped ...` comment instead of broken code.
 - **Explicit skips:** `async fn`, `unsafe fn`, unsupported parameter types (without `--arbitrary`), and methods without a matching public constructor emit `// SKIPPED ...` comments and increment the `Skipped:` header count.
+
+### 4.5 `verify` Runner & Transitive FNV-1a Proof Cache
+
+`cargo rattle-contracts verify` orchestrates formal verification in four stages:
+1. **Harness generation & scoping:** Scans the crate, generates `#[cfg(kani)]` harnesses to `[verify].harness_path` (respecting `--include-private`, `--arbitrary`, and `--type-binding`), and records `skipped` items when no harness can be emitted.
+2. **Transitive FNV-1a cache key:** Computes a deterministic 64-bit FNV-1a key per item covering the item's own contracts and `body_hash`, the transitive closure of resolved callees' contracts/`body_hash`es, and active verification options (`backend`, `unwind`, `arbitrary`, `type_bindings`). Unless `--no-cache` is passed, cache hits in `[verify].cache_path` restore prior `ProofStatus` without re-invoking Kani.
+3. **Kani execution & classification:** Invokes `cargo kani` (or `[verify].kani_bin`) with optional `--unwind` / `--timeout-secs` and classifies outcomes into `ProofStatus`: `proved` (unbounded pass + reachable `rattle_post_reachable` cover), `bounded_proved` (pass under explicit unwind), `counterexample`, `vacuous` (unreachable cover probe), `inconclusive`, or `skipped`.
+4. **Manifest update & proof gate:** Writes updated `ProofInfo` and summary counts to `--manifest` (when specified) and enforces `--require-proved` (`check --require-proved [--allow-bounded]` applies the same gate over precomputed manifests).
 
 ---
 

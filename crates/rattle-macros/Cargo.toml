@@ -19,6 +19,8 @@ proc-macro = true
 default = []
 # Emits nightly `#![feature(contracts)]` `core::contracts` hooks alongside runtime checks.
 core-contracts = []
+# Emits dual `#[cfg(kani)]` (`kani::assume` / `kani::assert`) and `#[cfg(not(kani))]` runtime checks.
+kani = []
 
 [dependencies]
 proc-macro2.workspace = true

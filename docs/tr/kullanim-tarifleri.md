@@ -2,7 +2,7 @@
 
 # Gerçek Dünya Kullanım Tarifleri
 
-`rattle-contracts` (`v0.4.1`) sürümünü sıfırdan başlatılan kütüphanelerde, çoklu crate çalışma alanlarında, 50.000 satırlık eski kod tabanlarında, `#![no_std]` gömülü hedeflerde, `async`/`unsafe` kodlarda, `proptest`/`kani` doğrulamalarında ve GitHub Actions CI hatlarında doğrudan kopyalayıp uygulayabileceğiniz tarifler.
+`rattle-contracts` (`v0.5.0`) sürümünü sıfırdan başlatılan kütüphanelerde, çoklu crate çalışma alanlarında, 50.000 satırlık eski kod tabanlarında, `#![no_std]` gömülü hedeflerde, `async`/`unsafe` kodlarda, `proptest` / `kani` / `verify` biçimsel doğrulamalarında ve GitHub Actions CI hatlarında doğrudan kopyalayıp uygulayabileceğiniz tarifler.
 
 ---
 
@@ -19,7 +19,7 @@ edition = "2021"
 rust-version = "1.71"
 
 [dependencies]
-rattle-contracts = "0.4.1"
+rattle-contracts = "0.5.0"
 ```
 
 ```rust
@@ -132,7 +132,7 @@ Büyük bir repoda tek seferde yüzlerce fonksiyona sözleşme eklemek PR'ları 
 - **Faz 3 — Güvenlik ve Alan Sınırlarının Sertleştirilmesi:**
   1. Kritik domain sınırlarını (ör. kripto, yetki, muhasebe) `#[opaque]` ile işaretleyin ve açık alan sızıntılarını (`opaque_field_leak`, `opaque_leak`) kapatın.
   2. CI'ya `--deny-unchecked-calls`, `--warn-io-gaps` ve `--warn-opaque-entries` bayraklarını ekleyin.
-  3. Sözleşmeli çekirdek modüller için `proptest` (`cargo rattle-contracts proptest`) ve gerekiyorsa `kani` koşumları üretin.
+  3. Sözleşmeli çekirdek modüller için `proptest` (`cargo rattle-contracts proptest`) ve Kani sınırlı model denetimi (`cargo rattle-contracts verify --require-proved`) çalıştırın.
 
 - **Faz 4 — Daraltma ve Sıkılaştırma:**
   1. Her sprint sonunda `cargo rattle-contracts baseline --update` ile çözülen eski borçları baseline'dan silin (`allow_growth = false`).
@@ -148,7 +148,7 @@ Büyük bir repoda tek seferde yüzlerce fonksiyona sözleşme eklemek PR'ları 
 
 ```toml
 [dependencies]
-rattle-contracts = { version = "0.4.1", default-features = false, features = [
+rattle-contracts = { version = "0.5.0", default-features = false, features = [
   "runtime-checks",
   "audit-only",
   "custom-handler",
@@ -191,7 +191,7 @@ Yerel `target_has_atomic = "ptr"` desteğine sahip hedeflerde `custom-handler` i
 
 ```toml
 [dependencies]
-rattle-contracts = { version = "0.4.1", default-features = false, features = [
+rattle-contracts = { version = "0.5.0", default-features = false, features = [
   "runtime-checks-debug",
   "custom-handler",
   "tracing",
@@ -300,6 +300,38 @@ cargo rattle-contracts proptest --arbitrary --type-binding T=u32 -o tests/rattle
 # #[cfg(kani)] kanıt koşumları üretir
 cargo rattle-contracts kani --arbitrary --type-binding T=u32 -o tests/rattle_kani.rs
 cargo kani
+
+# Uçtan uca önbellekli biçimsel doğrulama + kanıt kapısı (v0.5.0)
+cargo rattle-contracts verify \
+  --root examples/bank_account \
+  --require-proved \
+  --manifest target/bank-account-proved.json \
+  --format text
+
+# Mevcut manifesti check içinde kapılayın (--unwind gerekiyorsa --allow-bounded ekleyin)
+cargo rattle-contracts check \
+  --root examples/bank_account \
+  --manifest-in target/bank-account-proved.json \
+  --require-proved
+```
+
+Sözleşmeli işlevlerin içinde Mod A `#[cfg(kani)]` indirgemesini (`requires` için `kani::assume`, `ensures`/`invariant` için `kani::assert` ve `kani::cover!("rattle_post_reachable")`) açmak için `Cargo.toml` içinde `kani` feature'ını tanımlayın:
+
+```toml
+[features]
+kani = ["rattle-contracts/kani"]
+```
+
+Varsayılan doğrulama ayarlarını `rattle.toml` içinde sabitleyin:
+
+```toml
+[verify]
+backend = "kani"
+harness_path = "tests/rattle_kani.rs"
+cache_path = "target/rattle-proof-cache.json"
+unwind = 16
+timeout_secs = 120
+require_proved = false
 ```
 
 **Üretilen testler için kritik ipuçları:**
@@ -354,7 +386,7 @@ jobs:
 
 `rattle-contracts`, `contracts` crate'ine yakın ergonomi sunarken stabil statik denetim, ratchet baseline ve `#![no_std]` desteği ekler:
 
-| `contracts` (`0.6.11`) | `rattle-contracts` (`0.4.1`) | Notlar |
+| `contracts` (`0.6.11`) | `rattle-contracts` (`0.5.0`) | Notlar |
 | :--- | :--- | :--- |
 | `#[requires(x > 0)]` | `#[requires(x > 0)]` | İsteğe bağlı mesaj destekli: `#[requires(x > 0, "positive")]` |
 | `#[ensures(ret > x)]` | `#[ensures(ret > x)]` | Dönüş değeri `ret` olarak bağlanır |

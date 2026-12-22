@@ -2,7 +2,7 @@
 
 # `rattle-contracts` Türkçe Dokümantasyon Merkezi
 
-`rattle-contracts` (`v0.4.1`), stabil Rust projelerinde (`1.71+`) çalışma zamanı sözleşme kontrolleri, statik politika denetimi, aşamalı geçiş (ratchet) ve otomatik özellik/kanıt testi üretimi sunan bir Design-by-Contract araç takımıdır.
+`rattle-contracts` (`v0.5.0`), stabil Rust projelerinde (`1.71+`) çalışma zamanı sözleşme kontrolleri, statik politika denetimi, aşamalı geçiş (ratchet), otomatik özellik testi üretimi ve Kani sınırlı model denetimi (`verify` + `ProofStatus`) sunan bir **Hibrit Design-by-Contract ve Biçimsel Doğrulama Köprüsü**dür.
 
 > **Not:** Bu proje Anthropic'in Rattle (`anthropics/rattle`) projesinden esinlenmiş bağımsız bir topluluk projesidir; Anthropic ile bağlantılı değildir ve Anthropic tarafından onaylanmamıştır.
 
@@ -29,9 +29,9 @@ Hedefinize göre aşağıdaki okuma yolunu izleyebilirsiniz:
 | Belge | Odak Alanı | Kimler İçin? |
 | :--- | :--- | :--- |
 | [README.tr.md](https://github.com/Veba-n/rattle-contracts/blob/main/README.tr.md) | Hızlı başlangıç, crate özeti, CLI özeti, feature/MSRV tablosu | Herkes |
-| [dsl-rehberi.md](https://github.com/Veba-n/rattle-contracts/blob/main/docs/tr/dsl-rehberi.md) | DSL söz dizimi, saflık kuralları, `rattle.toml`, `rattle-baseline.json`, tam CLI bayrakları | Sözleşme yazan ve CI kuran geliştiriciler |
-| [kullanim-tarifleri.md](https://github.com/Veba-n/rattle-contracts/blob/main/docs/tr/kullanim-tarifleri.md) | Kopyalanabilir senaryolar, eski kod göçü, `#![no_std]`, `proptest`/`kani`, CI, SSS | Takım liderleri, gömülü ve CI mühendisleri |
-| [mimari.md](https://github.com/Veba-n/rattle-contracts/blob/main/docs/tr/mimari.md) | İç tasarım, Mermaid akış şeması, lowering detayları, IR/diff, güvenlik sınırları | Katkıda bulunanlar ve derin inceleme yapanlar |
+| [dsl-rehberi.md](https://github.com/Veba-n/rattle-contracts/blob/main/docs/tr/dsl-rehberi.md) | DSL söz dizimi, `kani` Mod A, `rattle.toml` (`[verify]`), `ProofStatus`, tam CLI bayrakları | Sözleşme yazan ve CI kuran geliştiriciler |
+| [kullanim-tarifleri.md](https://github.com/Veba-n/rattle-contracts/blob/main/docs/tr/kullanim-tarifleri.md) | Kopyalanabilir senaryolar, eski kod göçü, `#![no_std]`, `proptest`/`kani`/`verify`, CI, SSS | Takım liderleri, gömülü ve CI mühendisleri |
+| [mimari.md](https://github.com/Veba-n/rattle-contracts/blob/main/docs/tr/mimari.md) | İç tasarım, `#[cfg(kani)]` lowering, `ProofStatus`/IR/diff, geçişli kanıt önbelleği | Katkıda bulunanlar ve derin inceleme yapanlar |
 
 ## İngilizce Referans Belgeleri
 
@@ -43,9 +43,9 @@ Hedefinize göre aşağıdaki okuma yolunu izleyebilirsiniz:
 - [Examples Walkthrough](https://github.com/Veba-n/rattle-contracts/blob/main/docs/examples-walkthrough.md)
 - [Ecosystem & Migration](https://github.com/Veba-n/rattle-contracts/blob/main/docs/ecosystem-and-migration.md)
 
-## `v0.4.1` Doğrulama Matrisi Özeti
+## `v0.5.0` Doğrulama Matrisi Özeti
 
-- **Test kapsamı:** 97 workspace testi + 17 UI derleme-hatası (`trybuild`) senaryosu + 13 çalıştırılabilir doctest + `real_world_compat` (6/6) + `example-bank-account` `proptest` (3/3).
+- **Hibrit katmanlar:** Çalışma zamanı (`runtime-checks-debug` / `runtime-checks`), statik politika (`check`), özellik tabanlı test (`proptest`) ve Kani CBMC sınırlı model denetimi (`kani` feature + `verify` + `--require-proved`, [`.github/workflows/kani.yml`](https://github.com/Veba-n/rattle-contracts/blob/main/.github/workflows/kani.yml)).
 - **Platformlar:** Linux, macOS, Windows.
 - **Derleyiciler ve MSRV:** Kütüphaneler `rustc 1.71+` (Edition 2021; `defmt` için `1.81+`), CLI `rustc 1.88+` (Edition 2024), `core-contracts` ve `rattle-lint` nightly.
-- **Hedef mimariler:** `thumbv6m-none-eabi`, `thumbv7em-none-eabihf`, `wasm32`.
+- **Hedef mimariler:** `thumbv6m-none-eabi`, `thumbv7em-none-eabihf`, `wasm32-unknown-unknown`.

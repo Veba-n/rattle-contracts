@@ -9,5 +9,8 @@ publish = false
 [dependencies]
 rattle-contracts.workspace = true
 
+[features]
+kani = ["rattle-contracts/kani"]
+
 [dev-dependencies]
 proptest = "1"

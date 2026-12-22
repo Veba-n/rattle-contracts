@@ -3,7 +3,9 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::{ContractItem, ContractManifest, ContractStatus, MANIFEST_SCHEMA_VERSION};
+use crate::manifest::{
+    ContractItem, ContractManifest, ContractStatus, ProofStatus, MANIFEST_SCHEMA_VERSION,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -20,6 +22,7 @@ pub enum DiffKind {
     ExemptionReasonChanged,
     OpaqueBoundaryChanged,
     ImplOnlyChanged,
+    ProofStatusChanged,
 }
 
 impl DiffKind {
@@ -38,6 +41,7 @@ impl DiffKind {
             Self::ExemptionReasonChanged => "ExemptionReasonChanged",
             Self::OpaqueBoundaryChanged => "OpaqueBoundaryChanged",
             Self::ImplOnlyChanged => "ImplOnlyChanged",
+            Self::ProofStatusChanged => "ProofStatusChanged",
         }
     }
 }
@@ -109,6 +113,9 @@ pub fn diff_manifests(old: &ContractManifest, new: &ContractManifest) -> Manifes
                 }
                 if n.opaque {
                     kinds.push(DiffKind::OpaqueBoundaryChanged);
+                }
+                if n.proof.status != ProofStatus::NotChecked {
+                    kinds.push(DiffKind::ProofStatusChanged);
                 }
                 if !kinds.is_empty() {
                     entries.push(DiffEntry {
@@ -209,6 +216,10 @@ pub fn diff_manifests(old: &ContractManifest, new: &ContractManifest) -> Manifes
                     kinds.push(DiffKind::ImplOnlyChanged);
                 }
 
+                if o.proof.status != n.proof.status {
+                    kinds.push(DiffKind::ProofStatusChanged);
+                }
+
                 if !kinds.is_empty() {
                     let labels = kinds
                         .iter()
@@ -285,7 +296,7 @@ impl ManifestDiff {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manifest::{ExemptionInfo, ItemKind, Visibility};
+    use crate::manifest::{ExemptionInfo, ItemKind, ProofInfo, Visibility};
 
     fn sample_item(id: &str, req: &[&str], ens: &[&str], hash: &str) -> ContractItem {
         ContractItem {
@@ -315,6 +326,7 @@ mod tests {
             spec_refs: Vec::new(),
             exempt: None,
             body_hash: hash.to_owned(),
+            proof: ProofInfo::default(),
         }
     }
 
@@ -489,5 +501,54 @@ mod tests {
             serde_json::from_str(raw_no_ver).expect("ManifestDiff without schema_version");
         assert_eq!(parsed.schema_version, MANIFEST_SCHEMA_VERSION);
         assert!(parsed.entries.is_empty());
+    }
+
+    #[test]
+    fn proof_status_diff_emits_with_impl_only_and_skips_new_not_checked() {
+        let old_impl = sample_item("fn_impl_and_proof", &["x > 0"], &[], "hash_old");
+
+        let mut new_impl = sample_item("fn_impl_and_proof", &["x > 0"], &[], "hash_new");
+        new_impl.proof.status = ProofStatus::Proved;
+
+        let new_unchecked_missing = sample_item("fn_new_unchecked", &[], &[], "hash_1");
+        let new_unchecked_contracted =
+            sample_item("fn_new_contracted_unchecked", &["x > 0"], &[], "hash_2");
+        let mut new_checked_contracted = sample_item("fn_new_proved", &["x > 0"], &[], "hash_3");
+        new_checked_contracted.proof.status = ProofStatus::BoundedProved;
+
+        let old = ContractManifest::new(".", vec![old_impl], 0, 0);
+        let new = ContractManifest::new(
+            ".",
+            vec![
+                new_impl,
+                new_unchecked_missing,
+                new_unchecked_contracted,
+                new_checked_contracted,
+            ],
+            0,
+            0,
+        );
+
+        let diff = diff_manifests(&old, &new);
+        let find = |id: &str| diff.entries.iter().find(|e| e.id == id);
+
+        let impl_entry = find("fn_impl_and_proof").expect("impl+proof entry");
+        assert_eq!(
+            impl_entry.kinds,
+            vec![DiffKind::ImplOnlyChanged, DiffKind::ProofStatusChanged]
+        );
+        assert_eq!(DiffKind::ProofStatusChanged.label(), "ProofStatusChanged");
+
+        assert!(find("fn_new_unchecked").is_none());
+        assert_eq!(
+            find("fn_new_contracted_unchecked")
+                .expect("contracted unchecked entry")
+                .kinds,
+            vec![DiffKind::ContractAdded]
+        );
+        assert_eq!(
+            find("fn_new_proved").expect("new proved entry").kinds,
+            vec![DiffKind::ContractAdded, DiffKind::ProofStatusChanged]
+        );
     }
 }

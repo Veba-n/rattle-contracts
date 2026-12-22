@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -47,6 +48,37 @@ pub struct RattleConfig {
     pub policy: PolicyConfig,
     pub ratchet: RatchetConfig,
     pub paths: PathsConfig,
+    pub verify: VerifyConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VerifyConfig {
+    pub backend: String,
+    pub harness_path: PathBuf,
+    pub cache_path: PathBuf,
+    pub unwind: Option<u32>,
+    pub timeout_secs: u64,
+    pub require_proved: bool,
+    pub arbitrary: bool,
+    pub type_bindings: BTreeMap<String, String>,
+    pub kani_bin: Option<PathBuf>,
+}
+
+impl Default for VerifyConfig {
+    fn default() -> Self {
+        Self {
+            backend: "kani".to_owned(),
+            harness_path: PathBuf::from("tests/rattle_kani.rs"),
+            cache_path: PathBuf::from("target/rattle-proof-cache.json"),
+            unwind: None,
+            timeout_secs: 120,
+            require_proved: false,
+            arbitrary: false,
+            type_bindings: BTreeMap::new(),
+            kani_bin: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

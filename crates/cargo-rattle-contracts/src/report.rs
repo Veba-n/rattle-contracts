@@ -24,11 +24,35 @@ fn escape_github_prop(s: &str) -> String {
         .replace(',', "%2C")
 }
 
+fn has_proof_counts(summary: &ManifestSummary) -> bool {
+    summary.proved > 0
+        || summary.bounded_proved > 0
+        || summary.counterexamples > 0
+        || summary.vacuous > 0
+        || summary.proof_skipped > 0
+}
+
+fn format_proof_suffix(summary: &ManifestSummary) -> String {
+    if has_proof_counts(summary) {
+        format!(
+            " proved={} bounded={} counterexamples={} vacuous={} skipped={}",
+            summary.proved,
+            summary.bounded_proved,
+            summary.counterexamples,
+            summary.vacuous,
+            summary.proof_skipped,
+        )
+    } else {
+        String::new()
+    }
+}
+
 pub fn render_diagnostics(
     diags: &[Diagnostic],
     summary: &ManifestSummary,
     format: OutputFormat,
 ) -> Result<String, String> {
+    let proof_suffix = format_proof_suffix(summary);
     match format {
         OutputFormat::Text => {
             let mut out = String::new();
@@ -43,7 +67,7 @@ pub fn render_diagnostics(
                 ));
             }
             out.push_str(&format!(
-                "summary: checked={} contracted={} exempt={} missing={} coverage={:.2}% tautologies={} opaque_violations={}\n",
+                "summary: checked={} contracted={} exempt={} missing={} coverage={:.2}% tautologies={} opaque_violations={}{proof_suffix}\n",
                 summary.total_checked,
                 summary.contracted,
                 summary.exempt,
@@ -70,7 +94,7 @@ pub fn render_diagnostics(
                 ));
             }
             out.push_str(&format!(
-                "::notice title=rattle-summary::checked={} contracted={} exempt={} missing={} coverage={:.2}%\n",
+                "::notice title=rattle-summary::checked={} contracted={} exempt={} missing={} coverage={:.2}%{proof_suffix}\n",
                 summary.total_checked,
                 summary.contracted,
                 summary.exempt,
@@ -242,6 +266,7 @@ mod tests {
             coverage_pct: 33.33,
             tautology_warnings: 0,
             opaque_violations: 0,
+            ..ManifestSummary::default()
         };
         let rendered = render_diagnostics(&diags, &summary, OutputFormat::Sarif).expect("sarif");
         let v: serde_json::Value = serde_json::from_str(&rendered).expect("valid json");

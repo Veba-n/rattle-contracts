@@ -124,7 +124,8 @@ pub use graph::{
 };
 pub use manifest::{
     validate_schema_version, ContractItem, ContractManifest, ContractStatus, ExemptionInfo,
-    ItemKind, ManifestSummary, ParamSpec, Visibility, MANIFEST_SCHEMA_VERSION,
+    ItemKind, ManifestSummary, ParamSpec, ProofInfo, ProofStatus, Visibility,
+    MANIFEST_SCHEMA_VERSION,
 };
 
 /// Deterministic 64-bit FNV-1a hash formatted as 16 lowercase hex chars.

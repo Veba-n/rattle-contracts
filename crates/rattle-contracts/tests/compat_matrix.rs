@@ -374,3 +374,49 @@ fn logging_features_compile_and_execute_cleanly() {
 
     assert_eq!(identity(3), 3);
 }
+
+#[cfg(feature = "kani")]
+#[test]
+fn kani_feature_dual_lowering_compiles_and_passes_under_not_kani() {
+    #[rattle_contracts::invariant(self.count <= self.max)]
+    struct KaniBoundedCounter {
+        count: u32,
+        max: u32,
+    }
+
+    #[rattle_contracts::invariant]
+    impl KaniBoundedCounter {
+        #[rattle_contracts::requires(max > 0)]
+        fn try_new(max: u32) -> Option<Self> {
+            Some(Self { count: 0, max })
+        }
+
+        #[rattle_contracts::contract(
+            requires(delta > 0 && self.count + delta <= self.max),
+            ensures(self.count == old(self.count) + delta),
+            ensures(ret == self.count),
+        )]
+        fn advance(&mut self, delta: u32) -> u32 {
+            self.count += delta;
+            self.count
+        }
+    }
+
+    #[rattle_contracts::requires(n > 0)]
+    #[rattle_contracts::ensures(ret == n)]
+    fn count_to(n: u32) -> u32 {
+        let mut i = 0u32;
+        #[rattle_contracts::loop_invariant(i <= n)]
+        while i < n {
+            i += 1;
+        }
+        rattle_contracts::loop_check!(i == n, "loop finished at n");
+        rattle_contracts::loop_check!(i <= n);
+        i
+    }
+
+    let mut c = KaniBoundedCounter::try_new(10).expect("valid counter");
+    assert_eq!(c.advance(4), 4);
+    assert_eq!(c.advance(6), 10);
+    assert_eq!(count_to(5), 5);
+}

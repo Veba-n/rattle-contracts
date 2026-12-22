@@ -3,10 +3,11 @@
 # `rattle-contracts`
 
 [![CI](https://github.com/Veba-n/rattle-contracts/actions/workflows/ci.yml/badge.svg)](https://github.com/Veba-n/rattle-contracts/actions/workflows/ci.yml)
+[![Kani Verification](https://github.com/Veba-n/rattle-contracts/actions/workflows/kani.yml/badge.svg)](https://github.com/Veba-n/rattle-contracts/actions/workflows/kani.yml)
 [![crates.io](https://img.shields.io/crates/v/rattle-contracts.svg)](https://crates.io/crates/rattle-contracts)
 [![docs.rs](https://docs.rs/rattle-contracts/badge.svg)](https://docs.rs/rattle-contracts)
 [![MSRV libs 1.71+ | CLI 1.88+](https://img.shields.io/badge/MSRV-libs%201.71%2B%20%7C%20CLI%201.88%2B-blue.svg)](https://github.com/Veba-n/rattle-contracts/blob/main/docs/tr/kullanim-tarifleri.md)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#lisans)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/Veba-n/rattle-contracts/blob/main/README.tr.md#lisans)
 
 > **Bağımsız Topluluk Projesi:** Anthropic'in Rattle (`anthropics/rattle`) projesinden esinlenilmiştir. Anthropic ile herhangi bir bağı yoktur ve Anthropic tarafından onaylanmış resmi bir proje değildir.
 >
@@ -14,11 +15,23 @@
 >
 > **English Docs:** [DSL & CLI Reference](https://github.com/Veba-n/rattle-contracts/blob/main/docs/dsl-reference.md) · [Adoption Cookbook](https://github.com/Veba-n/rattle-contracts/blob/main/docs/adoption-cookbook.md) · [Architecture](https://github.com/Veba-n/rattle-contracts/blob/main/docs/architecture.md) · [Examples Walkthrough](https://github.com/Veba-n/rattle-contracts/blob/main/docs/examples-walkthrough.md) · [Ecosystem & Migration](https://github.com/Veba-n/rattle-contracts/blob/main/docs/ecosystem-and-migration.md)
 
-Stabil Rust için tasarlanmış **Design-by-Contract (Sözleşmeye Dayalı Tasarım)** çalışma alanı (`v0.4.1`, kütüphaneler için **`1.71+`** Edition 2021, CLI için **`1.88+`** Edition 2024):
+Stabil Rust için tasarlanmış **Hibrit Design-by-Contract ve Biçimsel Doğrulama Köprüsü (Hybrid Design-by-Contract & Formal Verification Bridge)** (`v0.5.0`, kütüphaneler için **`1.71+`** Edition 2021, CLI için **`1.88+`** Edition 2024):
 
 - **`rattle-core` (`#![no_std]`)**: Zorunlu `alloc` bağımlılığı olmadan `ContractViolation` telemetrisi, `custom-handler`, `audit-only` ve isteğe bağlı `log` / `tracing` / `defmt` / `portable-atomic` arka uçları.
-- **`rattle-macros`**: `#[contract]`, `#[requires]`, `#[ensures]`, `#[invariant]`, `#[loop_invariant]`, `#[spec]`, `#[spec_fn]`, `#[opaque]`, `#[exempt]` ve `loop_check!` makroları.
-- **`rattle-ir` ve `cargo-rattle-contracts`**: Deterministik `contracts-manifest.json` (`schema_version = 1`), `ImplOnlyChanged` PR fark analizi, aşamalı geçiş için `rattle-baseline.json` (ratchet), SARIF `v2.1.0`, sınır haritaları (boundary map) ve `proptest` / `kani` kod üretimi.
+- **`rattle-macros`**: `#[contract]`, `#[requires]`, `#[ensures]`, `#[invariant]`, `#[loop_invariant]`, `#[spec]`, `#[spec_fn]`, `#[opaque]`, `#[exempt]`, `loop_check!` makroları ve `kani` feature'ı ile Mod A `#[cfg(kani)]` indirgemesi (`kani::assume`, `kani::assert`, `kani::cover!("rattle_post_reachable")`).
+- **`rattle-ir` ve `cargo-rattle-contracts`**: `ProofStatus` / `ProofInfo` içeren deterministik `contracts-manifest.json` (`schema_version = 1`), `ImplOnlyChanged` + `ProofStatusChanged` PR fark analizi, aşamalı geçiş için `rattle-baseline.json` (ratchet), SARIF `v2.1.0`, sınır haritaları, `proptest` / `kani` kod üretimi ve önbellekli `verify` çalıştırıcısı (`--require-proved`).
+
+## Neyi Kanıtlar vs. Neyi Kanıtlamaz?
+
+`rattle-contracts`, çalışma zamanı sözleşmelerini, statik politika denetimini ve sınırlı (bounded) biçimsel doğrulamayı birleştirir — gerçekte sunulmayan sınırsız bir statik kanıt iddiasında bulunmaz:
+
+| Katman / Arka Uç | Durum | Neyi Kanıtlar / Denetler? | Neyi **Kanıtlamaz**? |
+| :--- | :---: | :--- | :--- |
+| **`debug` çalışma zamanı** (`runtime-checks-debug`) | `v0.3+` | Testlerde/geliştirme koşularında tetiklenen girdiler için `requires`, `ensures`, `invariant` ve `loop_invariant` denetler (`cfg!(debug_assertions)`). | Test edilmemiş girdiler için tam güvenliği; `--release` derlemelerinde devreden çıkar. |
+| **`release` `runtime-checks`** | `v0.3+` | Üretim derlemelerinde sözleşmeleri zorunlu kılar (`custom-handler` / `audit-only` ile loglayabilir). | İhlallerin derleme zamanında imkansız olduğunu; çalışma zamanında ilgili yolun çalışmasına bağlıdır. |
+| **`Kani` CBMC sınırlı model denetimi** (`kani` feature + `verify`) | **`v0.5.0`** | Açma sınırı (`--unwind`) içindeki **tüm** sembolik girdi ve yolları inceler (`proved` vs `bounded_proved`), `counterexample` bulur ve `kani::cover!` ile `vacuous` sözleşmeleri yakalar. | `--unwind` sınırını aşan sınırsız döngüleri (`bounded_proved` olarak ayrılır, `proved` sayılmaz), harici FFI/opak gövdeleri veya doğrulanmamış bağımlılıkları. |
+| **`Creusot` / `Verus` / `Flux`** | `v0.6` (planlı) | Harici tümdengelimli / inceltme tipli (refinement) / sınırsız SMT kanıt arka uçları. | `v0.5.0` sürümünde henüz mevcut değildir. |
+| **`rattle-lint` MIR→Z3** | `v0.7` (planlı) | Nightly `rattle-lint` içinde derleyiciyle bütünleşik MIR→Z3 statik çözücü geçişi. | `v0.5.0` sürümünde henüz mevcut değildir (mevcut `rattle-lint` yalnızca HIR işaretçilerini ve `#[spec_fn]` tip saflığını denetler). |
 
 ## Kurulum
 
@@ -63,11 +76,12 @@ impl Account {
 }
 ```
 
-Projede yapılandırma ve denetim başlatmak için:
+Projede yapılandırma, denetim ve Kani kanıt kapısını çalıştırmak için:
 
 ```bash
 cargo rattle-contracts init
 cargo rattle-contracts check --deny-unchecked-calls --warn-opaque-entries --warn-io-gaps
+cargo rattle-contracts verify --root examples/bank_account --require-proved
 ```
 
 ## Çalışma Alanı Crate'leri
@@ -76,9 +90,9 @@ cargo rattle-contracts check --deny-unchecked-calls --warn-opaque-entries --warn
 | :--- | :--- | :---: |
 | [`rattle-contracts`](https://github.com/Veba-n/rattle-contracts/tree/main/crates/rattle-contracts) | Genel arayüz (`prelude::*`, feature flag'ler, `loop_check!`) | Yayında |
 | [`rattle-core`](https://github.com/Veba-n/rattle-contracts/tree/main/crates/rattle-core) | `#![no_std]` çalışma zamanı ilkelleri ve ihlal yöneticileri | Yayında |
-| [`rattle-macros`](https://github.com/Veba-n/rattle-contracts/tree/main/crates/rattle-macros) | Proc-macro DSL (`#[contract]`, `#[requires]`, `#[ensures]`, ...) | Yayında |
-| [`rattle-ir`](https://github.com/Veba-n/rattle-contracts/tree/main/crates/rattle-ir) | Kanonik manifest IR, FNV-1a özetleme, sınır haritası, PR diff | Yayında |
-| [`cargo-rattle-contracts`](https://github.com/Veba-n/rattle-contracts/tree/main/crates/cargo-rattle-contracts) | Stabil `syn` denetimi, ratchet, harita, `proptest`/`kani` CLI | Yayında |
+| [`rattle-macros`](https://github.com/Veba-n/rattle-contracts/tree/main/crates/rattle-macros) | Proc-macro DSL (`#[contract]`, `#[requires]`, `#[ensures]`, `kani` indirgemesi) | Yayında |
+| [`rattle-ir`](https://github.com/Veba-n/rattle-contracts/tree/main/crates/rattle-ir) | Kanonik manifest IR, `ProofStatus`, FNV-1a özetleme, sınır haritası, PR diff | Yayında |
+| [`cargo-rattle-contracts`](https://github.com/Veba-n/rattle-contracts/tree/main/crates/cargo-rattle-contracts) | Stabil `syn` denetimi, ratchet, harita, `proptest`/`kani` üretimi ve `verify` | Yayında |
 | [`rattle-lint`](https://github.com/Veba-n/rattle-contracts/tree/main/crates/rattle-lint) | İzole nightly `rustc_private` HIR/Ty tamamlayıcı aracı | Yalnızca repo |
 
 ## CLI Alt Komutları
@@ -86,16 +100,17 @@ cargo rattle-contracts check --deny-unchecked-calls --warn-opaque-entries --warn
 | Alt Komut | Amaç | Öne Çıkan Bayraklar |
 | :--- | :--- | :--- |
 | `init` | `rattle.toml`, `AGENTS.md` ve isteğe bağlı CI dosyası oluşturur | `--root`, `--with-ci`, `--force` |
-| `check` | Kapsam, istisna hijyeni, saflık, totoloji ve `#![opaque]` kurallarını denetler | `--strict`, `--baseline`, `--changed-since`, `--format text\|json\|github\|sarif`, `--manifest`, `--deny-unchecked-calls`, `--warn-io-gaps`, `--warn-opaque-entries` |
-| `map` | Girdi/çıktı/sınır çağrı grafiğini üretir | `--format text\|mermaid\|dot\|json`, `-o/--output` |
+| `check` | Kapsam, istisna hijyeni, saflık, totoloji, `#![opaque]` ve kanıt kapısı denetler | `--strict`, `--baseline`, `--changed-since`, `--format text\|json\|github\|sarif`, `--manifest`, `--manifest-in`, `--deny-unchecked-calls`, `--warn-io-gaps`, `--warn-opaque-entries`, `--require-proved`, `--allow-bounded` |
+| `verify` | Sözleşmeler üzerinde Kani çalıştırır, önbellekler ve manifest `ProofStatus` alanını günceller | `--backend`, `--manifest`, `--unwind`, `--timeout-secs`, `--no-cache`, `--require-proved`, `--allow-bounded`, `--include-private`, `--arbitrary`, `--type-binding`, `--format text\|json\|github\|sarif`, `-o/--output` |
+| `map` | Girdi/çıktı/sınır çağrı grafiğini üretir (`proof_status` & `proved_nodes` dahil) | `--format text\|mermaid\|dot\|json`, `-o/--output` |
 | `baseline` | Aşamalı geçiş (ratchet) için `rattle-baseline.json` üretir veya daraltır | `--output`, `--update`, `--allow-growth` |
 | `manifest` | Deterministik sıralanmış `contracts-manifest.json` üretir | `--strict`, `-o/--output` |
-| `diff` | İki manifesti karşılaştırır (`ContractChanged` vs `ImplOnlyChanged`) | `<old> <new>`, `--format md\|json`, `--fail-on-removed` |
+| `diff` | İki manifesti karşılaştırır (`ContractChanged` vs `ImplOnlyChanged` vs `ProofStatusChanged`) | `<old> <new>`, `--format md\|json`, `--fail-on-removed` |
 | `proptest` | Sözleşmelerden çalıştırılabilir `proptest` testleri üretir | `--manifest`, `--crate-name`, `--include-private`, `--arbitrary`, `--type-binding PARAM=TYPE`, `-o/--output` |
 | `kani` | Sözleşmelerden `#[cfg(kani)]` kanıt koşumları (harness) üretir | `--manifest`, `--crate-name`, `--include-private`, `--arbitrary`, `--type-binding PARAM=TYPE`, `-o/--output` |
 | `doctor` | `rustc`, nightly/`rustc-dev`, `cargo-kani`, yapılandırma ve `proptest` durumunu yoklar | `--root` |
 
-Çıkış kodları: `0` başarılı · `1` politika/kapsam hatası veya `diff --fail-on-removed` bulgusu · `2` yapılandırma/ayrıştırma/çalışma zamanı veya baseline büyüme hatası. Tüm bayraklar için [DSL ve CLI Rehberi](https://github.com/Veba-n/rattle-contracts/blob/main/docs/tr/dsl-rehberi.md) belgesine bakın.
+Çıkış kodları: `0` başarılı · `1` politika/kapsam/kanıt kapısı hatası veya `diff --fail-on-removed` bulgusu · `2` yapılandırma/ayrıştırma/çalışma zamanı veya baseline büyüme hatası. Tüm bayraklar için [DSL ve CLI Rehberi](https://github.com/Veba-n/rattle-contracts/blob/main/docs/tr/dsl-rehberi.md) belgesine bakın.
 
 ## Minimal `rattle.toml`
 
@@ -115,7 +130,22 @@ allow_growth = false
 [paths]
 include = ["src/**/*.rs"] # çoklu crate workspace kökü için: ["crates/*/src/**/*.rs"]
 exclude = ["target/**", "**/tests/**", "**/benches/**", "**/examples/**"]
+
+[verify]
+backend = "kani"
+harness_path = "tests/rattle_kani.rs"
+cache_path = "target/rattle-proof-cache.json"
+timeout_secs = 120
+require_proved = false
+arbitrary = false
+type_bindings = {} # örn. { T = "u32" }
 ```
+
+## Biçimsel Doğrulama Köprüsü (`kani`, `verify`, `ProofStatus`)
+
+`Cargo.toml` içinde `kani` feature'ını etkinleştirdiğinizde `rattle-macros` sözleşmeleri `#[cfg(kani)]` altında Mod A biçiminde indirger: `requires(...)` ifadeleri `kani::assume(...)` olur; `ensures(...)`, `invariant(...)` ve `loop_invariant(...)` ifadeleri `kani::assert(...)` olur; çıkışta ise ön koşulların erişilemez (vacuous) kalıp kalmadığını denetlemek için `kani::cover!(..., "rattle_post_reachable")` yayılır.
+
+`cargo rattle-contracts verify` Kani koşumlarını çalıştırır, geçişli FNV-1a önbellek anahtarıyla kanıtları saklar, her öğenin `ProofStatus` değerini (`not_checked`, `proved`, `bounded_proved`, `counterexample`, `inconclusive`, `vacuous`, `skipped`) `contracts-manifest.json` içine yazar ve `--require-proved` kapısını uygular (CI'da [`.github/workflows/kani.yml`](https://github.com/Veba-n/rattle-contracts/blob/main/.github/workflows/kani.yml) ile zorunlu koşulur). Önceden üretilmiş bir manifesti `cargo rattle-contracts check --manifest-in target/proved.json --require-proved` ile doğrudan kapılayabilirsiniz (`bounded_proved` için `--allow-bounded` ekleyin).
 
 ## Kullanım Kalıpları
 
@@ -126,9 +156,9 @@ exclude = ["target/**", "**/tests/**", "**/benches/**", "**/examples/**"]
 
 Tüm senaryolar için kopyalanabilir reçeteler [Kullanım Tarifleri](https://github.com/Veba-n/rattle-contracts/blob/main/docs/tr/kullanim-tarifleri.md) ve [Ecosystem & Migration](https://github.com/Veba-n/rattle-contracts/blob/main/docs/ecosystem-and-migration.md) belgelerindedir.
 
-### PR Sözleşme Farkı (`ImplOnlyChanged`) ve `proptest`
+### PR Sözleşme Farkı (`ImplOnlyChanged`, `ProofStatusChanged`) ve `proptest`
 
-`cargo rattle-contracts diff`, yalnızca gövde değişikliklerini (`ImplOnlyChanged`) sözleşme değişikliklerinden ayırır:
+`cargo rattle-contracts diff`, yalnızca gövde değişikliklerini (`ImplOnlyChanged`) ve kanıt durumu geçişlerini (`ProofStatusChanged`) sözleşme değişikliklerinden ayırır:
 
 ```markdown
 ## Rattle Contract Diff
@@ -150,20 +180,19 @@ cargo test -p example-bank-account --tests
 - **Varsayılanlar:** `default = ["std", "runtime-checks-debug"]`.
 - **Kontrol anahtarları (öncelik sırasıyla):** `runtime-checks-off` (her zaman kapalı, en yüksek öncelik) > `runtime-checks` (her zaman açık) > `runtime-checks-debug` (`cfg!(debug_assertions)`).
 - **İhlal yönetimi ve loglama:** `custom-handler`, `audit-only` (yalnızca üst seviye ikili dosyalarda/binary'lerde kullanın), `log`, `tracing`, `defmt` (`1.81+`), `portable-atomic`.
-- **Nightly köprüsü:** `core-contracts` (`#![feature(contracts)]`).
-- **MSRV:** Kütüphaneler (`rattle-core`, `rattle-ir`, `rattle-macros`, `rattle-contracts`) **`1.71+`** (Edition 2021; `defmt` `1.81+` ister). `cargo-rattle-contracts` CLI aracı **`1.88+`** (Edition 2024) ister. `core-contracts` ve `rattle-lint` **nightly** gerektirir.
+- **Biçimsel ve nightly köprüler:** `kani` (Mod A `#[cfg(kani)]` `kani::assume` / `kani::assert` / `kani::cover!` indirgemesi) ve `core-contracts` (`#![feature(contracts)]`, nightly).
+- **MSRV ve hedefler:** Kütüphaneler (`rattle-core`, `rattle-ir`, `rattle-macros`, `rattle-contracts`) **`1.71+`** (Edition 2021; `defmt` `1.81+` ister). `cargo-rattle-contracts` CLI aracı **`1.88+`** (Edition 2024) ister. `core-contracts` ve `rattle-lint` **nightly** gerektirir. Linux, macOS ve Windows; `rustc` `1.71` / `1.81` / `1.88`; `thumbv6m-none-eabi`, `thumbv7em-none-eabihf` ve `wasm32-unknown-unknown` hedeflerinde doğrulanmıştır ve [`kani.yml`](https://github.com/Veba-n/rattle-contracts/blob/main/.github/workflows/kani.yml) ile engelleyici Kani kanıt CI kapısı çalıştırılır.
 - **`docs.rs`:** `["std", "runtime-checks-debug", "custom-handler", "log", "tracing", "defmt", "portable-atomic"]` feature'ları ile derlenir (`core-contracts` ve `runtime-checks-off` hariç tutulur).
-- **Doğrulama kapsamı (`v0.4.1`):** 97 workspace testi + 17 UI derleme-hatası (`compile-fail`) senaryosu + 13 çalıştırılabilir doctest + `real_world_compat` (6/6) + `example-bank-account` `proptest` (3/3); Linux, macOS ve Windows; `rustc` `1.71` / `1.81` / `1.88`; `thumbv6m-none-eabi`, `thumbv7em-none-eabihf` ve `wasm32` hedeflerinde doğrulanmıştır.
 
 ## Türkçe ve İngilizce Dokümantasyon
 
 | Türkçe Belge | İngilizce Karşılığı | İçerik |
 | :--- | :--- | :--- |
-| [Türkçe Ana Sayfa](https://github.com/Veba-n/rattle-contracts/blob/main/README.tr.md) | [README.md](https://github.com/Veba-n/rattle-contracts/blob/main/README.md) | Kurulum, 30 saniyelik örnek, CLI özeti, feature/MSRV |
+| [Türkçe Ana Sayfa](https://github.com/Veba-n/rattle-contracts/blob/main/README.tr.md) | [README.md](https://github.com/Veba-n/rattle-contracts/blob/main/README.md) | Kurulum, hibrit doğrulama tablosu, CLI özeti, `verify`/`ProofStatus`, feature/MSRV |
 | [Dokümantasyon Merkezi](https://github.com/Veba-n/rattle-contracts/blob/main/docs/tr/README.md) | [Examples Walkthrough](https://github.com/Veba-n/rattle-contracts/blob/main/docs/examples-walkthrough.md) | Okuma sırası, rol bazlı rehber haritası |
-| [DSL ve CLI Rehberi](https://github.com/Veba-n/rattle-contracts/blob/main/docs/tr/dsl-rehberi.md) | [DSL & CLI Reference](https://github.com/Veba-n/rattle-contracts/blob/main/docs/dsl-reference.md) | Öznitelikler, operatörler, saflık kuralları, `rattle.toml`, CLI |
-| [Kullanım Tarifleri](https://github.com/Veba-n/rattle-contracts/blob/main/docs/tr/kullanim-tarifleri.md) | [Adoption Cookbook](https://github.com/Veba-n/rattle-contracts/blob/main/docs/adoption-cookbook.md) | Greenfield, ratchet, `#![no_std]`, CI/SARIF, SSS |
-| [Mimari Rehber](https://github.com/Veba-n/rattle-contracts/blob/main/docs/tr/mimari.md) | [Architecture](https://github.com/Veba-n/rattle-contracts/blob/main/docs/architecture.md) | Crate katmanları, macro lowering, `rattle-ir`, güvenlik sınırları |
+| [DSL ve CLI Rehberi](https://github.com/Veba-n/rattle-contracts/blob/main/docs/tr/dsl-rehberi.md) | [DSL & CLI Reference](https://github.com/Veba-n/rattle-contracts/blob/main/docs/dsl-reference.md) | Öznitelikler, `kani` Mod A, `rattle.toml` (`[verify]`), `ProofStatus`, CLI bayrakları |
+| [Kullanım Tarifleri](https://github.com/Veba-n/rattle-contracts/blob/main/docs/tr/kullanim-tarifleri.md) | [Adoption Cookbook](https://github.com/Veba-n/rattle-contracts/blob/main/docs/adoption-cookbook.md) | Greenfield, ratchet, `#![no_std]`, `proptest`/`kani`/`verify`, CI/SARIF, SSS |
+| [Mimari Rehber](https://github.com/Veba-n/rattle-contracts/blob/main/docs/tr/mimari.md) | [Architecture](https://github.com/Veba-n/rattle-contracts/blob/main/docs/architecture.md) | Crate katmanları, macro & `#[cfg(kani)]` lowering, `rattle-ir`, kanıt önbelleği |
 | — | [Ecosystem & Migration](https://github.com/Veba-n/rattle-contracts/blob/main/docs/ecosystem-and-migration.md) | `contracts 0.6.11` geçişi, `proptest`/`kani`, SARIF |
 
 ## Yapay Zeka Ajan Eklentisi (Antigravity & Claude Code)
@@ -183,4 +212,4 @@ sh plugins/rattle-contracts/install.sh both
 
 ## Lisans
 
-`MIT OR Apache-2.0` çift lisansı ile lisanslanmıştır.
+`MIT OR Apache-2.0` çift lisansı ile lisanslanmıştır. Bkz. [LICENSE-MIT](https://github.com/Veba-n/rattle-contracts/blob/main/LICENSE-MIT) ve [LICENSE-APACHE](https://github.com/Veba-n/rattle-contracts/blob/main/LICENSE-APACHE).

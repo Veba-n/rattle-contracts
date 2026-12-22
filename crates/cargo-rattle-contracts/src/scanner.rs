@@ -8,8 +8,8 @@ use ignore::WalkBuilder;
 use proc_macro2::{Span, TokenStream};
 use quote::ToTokens;
 use rattle_ir::{
-    ContractItem, ContractManifest, ContractStatus, ExemptionInfo, ItemKind, ParamSpec, Visibility,
-    fnv1a_hex,
+    ContractItem, ContractManifest, ContractStatus, ExemptionInfo, ItemKind, ParamSpec, ProofInfo,
+    Visibility, fnv1a_hex,
 };
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
@@ -583,6 +583,7 @@ impl FileScanner<'_> {
             spec_refs: parsed.spec_refs,
             exempt: parsed.exempt,
             body_hash: fnv1a_hex(&normalize_ws(&body_str)),
+            proof: ProofInfo::default(),
         });
     }
 
@@ -707,6 +708,7 @@ impl<'ast> Visit<'ast> for FileScanner<'_> {
                 spec_refs: parsed.spec_refs,
                 exempt: parsed.exempt,
                 body_hash: fnv1a_hex(&normalize_ws(&node.to_token_stream().to_string())),
+                proof: ProofInfo::default(),
             });
         }
     }
@@ -743,6 +745,7 @@ impl<'ast> Visit<'ast> for FileScanner<'_> {
                 spec_refs: parsed.spec_refs,
                 exempt: parsed.exempt,
                 body_hash: fnv1a_hex(&normalize_ws(&node.to_token_stream().to_string())),
+                proof: ProofInfo::default(),
             });
         }
     }
@@ -863,6 +866,7 @@ impl<'ast> Visit<'ast> for FileScanner<'_> {
             spec_refs: parsed.spec_refs,
             exempt: parsed.exempt,
             body_hash: fnv1a_hex(&normalize_ws(&node.to_token_stream().to_string())),
+            proof: ProofInfo::default(),
         });
     }
 }

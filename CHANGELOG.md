@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-22
+
+### Added
+- **Formal Verification Bridge (`kani` feature & Mode A `#[cfg(kani)]` lowering):** Added the `kani` feature on `rattle-macros` / `rattle-contracts` so contracted functions lower under `#[cfg(kani)]` using `kani::assume` for `requires` / entry invariants, `kani::assert` for `ensures` / exit invariants / `#[loop_invariant]`, and `kani::cover!("rattle_post_reachable")` as an anti-vacuity reachability probe.
+- **`rattle-ir` Proof Tracking (`ProofStatus`, `ProofInfo`, `ProofStatusChanged`, `BoundaryMap`):**
+  - Added `ProofStatus` (`not_checked`, `proved`, `bounded_proved`, `counterexample`, `inconclusive`, `vacuous`, `skipped`) and `ProofInfo` (omitted when `not_checked` for backward-compatible `v0.3`/`v0.4` deserialization), plus `ManifestSummary` proof counters.
+  - Added `DiffKind::ProofStatusChanged` in `diff_manifests` and `BoundaryNode::proof_status` / `BoundarySummary::proved_nodes` in `BoundaryMap`.
+- **`cargo rattle-contracts verify` & Proof Gate (`--require-proved`):**
+  - Added `verify` subcommand (`--root`, `--config`, `--backend`, `--manifest`, `--unwind`, `--timeout-secs`, `--no-cache`, `--require-proved`, `--allow-bounded`, `--include-private`, `--arbitrary`, `--type-binding`, `--format`, `-o/--output`, `--kani-bin`) with FNV-1a transitive proof caching.
+  - Added `[verify]` section in `rattle.toml` (`backend`, `harness_path`, `cache_path`, `unwind`, `timeout_secs`, `require_proved`, `arbitrary`, `type_bindings`, `kani_bin`).
+  - Added `check --require-proved`, `--allow-bounded`, and `--manifest-in` to enforce non-baselined `proof_required` gates over manifests.
+- **Blocking Kani CI Workflow & Updated Docs:** Added [`.github/workflows/kani.yml`](.github/workflows/kani.yml) running `verify --require-proved` and `cargo kani --tests` on `examples/bank_account` with `kani-proof-manifest` artifact upload, plus honest "Hybrid Design-by-Contract & Formal Verification Bridge" documentation in English and Turkish (`README.md`, `README.tr.md`, `docs/*`, `docs/tr/*`).
+
 ## [0.4.1] - 2026-12-22
 
 ### Added

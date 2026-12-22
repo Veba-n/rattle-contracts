@@ -1,8 +1,8 @@
 [English Architecture](https://github.com/Veba-n/rattle-contracts/blob/main/docs/architecture.md) · [Türkçe Dokümantasyon Merkezi](https://github.com/Veba-n/rattle-contracts/blob/main/docs/tr/README.md)
 
-# İç Mimari ve Teknik Tasarım (`v0.4.1`)
+# İç Mimari ve Teknik Tasarım (`v0.5.0`)
 
-Bu belge, `rattle-contracts` çalışma alanının 6 crate'li katmanlı mimarisini, proc-macro kod indirgeme (lowering) mekanizmasını, çalışma zamanı ihlal hattını, `rattle-ir` deterministik ara gösterimini, `proptest`/`kani` kod üretimini, güvenlik sınırlarını ve nightly `rattle-lint` HIR/Ty tamamlayıcısını ayrıntılandırır.
+Bu belge, `rattle-contracts` çalışma alanının 6 crate'li katmanlı mimarisini, proc-macro ve Mod A `#[cfg(kani)]` kod indirgeme (lowering) mekanizmasını, çalışma zamanı ihlal hattını, `rattle-ir` deterministik ara gösterimini (`ProofStatus`, FNV-1a, `diff`, `BoundaryMap`), `proptest`/`kani` kod üretimini, geçişli kanıt önbellekli `verify` boru hattını, güvenlik sınırlarını ve nightly `rattle-lint` HIR/Ty tamamlayıcısını ayrıntılandırır.
 
 ---
 
@@ -67,7 +67,9 @@ Gövdeyi doğrudan bir closure içinde çağırmak yerine `__rattle_call_once(||
 
 - **`async fn`:** Closure sarmalayıcısı yerine `async { ... }.await` bloğu kullanılır; böylece `ret` bağlaması `impl Future` yerine `.await` edilmiş somut `Output` değerini tutar.
 - **`unsafe fn`:** `sig.unsafety.is_some()` olduğunda closure veya `async` bloğu içinde `#[allow(unused_unsafe)] unsafe { ... }` korunur; böylece Edition 2021'de `E0133` hatası oluşmaz.
-- **`core-contracts` nightly köprüsü:** `core-contracts` feature'ı etkinken `#[::core::contracts::requires]` ve `#[::core::contracts::ensures]` kancaları üretilir; ancak `async fn` durumlarında `ret` `impl Future` olacağı için `#[::core::contracts::ensures]` üretilmez.
+- **`core-contracts` ve Mod A `kani` köprüleri:**
+  - `core-contracts` feature'ı etkinken `#[::core::contracts::requires]` ve `#[::core::contracts::ensures]` kancaları üretilir (`async fn` durumlarında `ret` `impl Future` olacağı için `#[::core::contracts::ensures]` üretilmez).
+  - `kani` feature'ı etkinken `lower.rs` Mod A `#[cfg(kani)]` enstrümantasyonunu yayar (`#[cfg(not(kani))]` çalışma zamanı yolunu korur): `requires` ve giriş `invariant` kontrolleri `::kani::assume(...)` olur; `ensures`, `*_ensures`, çıkış `invariant` ve `#[loop_invariant]` kontrolleri `::kani::assert(...)` olur; çıkışta ise boşuna kanıtı (`ProofStatus::Vacuous`) yakalamak için `::kani::cover!(true, "rattle_post_reachable")` erişilebilirlik sondası eklenir.
 
 ### `impl` Bloğunda `#[invariant]` ve Yapıcı Desteği
 
@@ -123,11 +125,12 @@ Dört JSON/IR yapısı sürüm `1` sözleşmesine tabidir:
 - Sözleşme ekleme/çıkarma: `ContractAdded`, `ContractRemoved` (`has_removed_contracts = true`)
 - Yan tümce değişimleri: `PreconditionChanged`, `PostconditionChanged`, `InvariantChanged`, `LoopInvariantChanged`, `SpecRefChanged`
 - İstisna ve sınır değişimleri: `ExemptionAdded`, `ExemptionRemoved`, `ExemptionReasonChanged`, `OpaqueBoundaryChanged`
+- Kanıt durumu geçişi: `proof.status` (`not_checked`, `proved`, `bounded_proved`, `counterexample`, `inconclusive`, `vacuous`, `skipped`) değiştiğinde `ProofStatusChanged` üretilir (yeni eklenen `not_checked` öğeler hariç).
 - Yalnızca gövde değişimi: Sözleşme yan tümceleri özdeş olup yalnızca `body_hash` değiştiğinde `ImplOnlyChanged` üretilir; böylece PR incelemecileri gerçek sözleşme değişikliklerine odaklanabilir.
 
 ### Sınır Haritası (`BoundaryMap`)
 
-`build_boundary_map`, çağrı grafiği üzerinden 4 tür bulgu üretir:
+`build_boundary_map`, çağrı grafiği üzerinden `proof_status` düğüm alanlarını ve `proved_nodes` özet sayacını taşır ve 4 tür bulgu üretir:
 - `uncontracted_callee`: Sözleşmeli bir işlevden sözleşmesiz (`missing`) bir işlevi çağıran kenar (`--deny-unchecked-calls`).
 - `unconstrained_input` / `unconstrained_output`: `requires` veya `ensures` içinde adı geçmeyen parametre veya `()` dışı dönüş tipi (`--warn-io-gaps`).
 - `opaque_boundary_entry`: Opak olmayan bir öğeden `#[opaque]` bir öğeye giren çağrı (`--warn-opaque-entries`).
@@ -142,6 +145,14 @@ Dört JSON/IR yapısı sürüm `1` sözleşmesine tabidir:
 2. **Yapıcı destekli metotlar (`&self` / `&mut self`):** Türün `new`, `with_capacity`, `default` gibi açık yapıcıları indekslenir; önce yapıcının `requires` koşulları varsayılır, `Option`/`Result` dönüşlerinde `None`/`Err` dalları filtrelenir, metot çağrılır ve türde `#[invariant]` varsa `::rattle_contracts::Invariant::check_invariant(&__self)` doğrulanır (hedef crate bağımlılıklarında `rattle-contracts` yoksa invariant assertion'ı güvenli biçimde atlanır).
 3. **Derinlik ve tanımlayıcı korumaları:** AST ifade yürüyüşü `MAX_DEPTH = 64`, tip çözümlemesi `MAX_TYPE_DEPTH = 16` sınırına tabidir; üretilen fonksiyon isimleri `sanitize_ident` ile Rust anahtar kelimelerinden ve geçersiz karakterlerden arındırılır.
 4. **Güvenli atlama:** `async fn`, `unsafe fn` veya uygun yapıcısı bulunamayan metotlar `// SKIPPED ...` yorumuyla atlanır.
+
+### `verify` Çalıştırıcısı ve Geçişli FNV-1a Kanıt Önbelleği
+
+`cargo rattle-contracts verify` dört aşamalı bir doğrulama boru hattı işletir:
+1. **Koşum üretimi ve kapsam:** Crate'i tarar, `#[cfg(kani)]` koşumlarını `[verify].harness_path` dosyasına yazar (`--include-private`, `--arbitrary`, `--type-binding` bayraklarını uygular) ve üretilemeyen öğeleri `skipped` olarak kaydeder.
+2. **Geçişli FNV-1a önbellek anahtarı:** Öğenin kendi sözleşmeleri ile `body_hash` değerini, çözümlenen çağrılan işlevlerin (transitive callees) sözleşme/gövde özetlerini ve etkin doğrulama ayarlarını (`backend`, `unwind`, `arbitrary`, `type_bindings`) birleştiren 64-bit FNV-1a önbellek anahtarı hesaplar. `--no-cache` verilmedikçe `[verify].cache_path` içindeki eşleşmeler Kani'yi tekrar çalıştırmadan önbellekten okunur.
+3. **Kani yürütme ve sınıflandırma:** `cargo kani` (veya `[verify].kani_bin`) aracını isteğe bağlı `--unwind` / `--timeout-secs` sınırlarıyla çalıştırır ve sonucu `ProofStatus` değerine eşler (`proved`, `bounded_proved`, `counterexample`, `vacuous`, `inconclusive`, `skipped`).
+4. **Manifest ve kapı zorunluluğu:** Güncel `ProofInfo` / özet sayaçlarını `--manifest` dosyasına yazar ve `--require-proved` kapısını uygular (`check --require-proved [--allow-bounded]` aynı kapıyı önceden üretilmiş manifestler üzerinde çalıştırır).
 
 ---
 

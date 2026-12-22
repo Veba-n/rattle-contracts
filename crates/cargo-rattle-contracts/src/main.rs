@@ -4,13 +4,17 @@ mod config;
 mod report;
 mod scanner;
 mod templates;
+mod verify;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use rattle_ir::{BoundaryFindingKind, ContractManifest, build_boundary_map, diff_manifests};
+use rattle_ir::{
+    BoundaryFindingKind, ContractManifest, ContractStatus, ItemKind, ProofInfo, ProofStatus,
+    build_boundary_map, diff_manifests,
+};
 
 use crate::baseline::BaselineFile;
 use crate::config::{
@@ -83,6 +87,60 @@ enum InnerCmd {
         /// Emit warnings when non-opaque functions call into `#[opaque]` boundaries.
         #[arg(long)]
         warn_opaque_entries: bool,
+        /// Require all contracted functions/methods to have `proved` status.
+        #[arg(long)]
+        require_proved: bool,
+        /// Accept `bounded_proved` status when `--require-proved` is active.
+        #[arg(long)]
+        allow_bounded: bool,
+        /// Load proof statuses from an existing `contracts-manifest.json` emitted by `verify`.
+        #[arg(long)]
+        manifest_in: Option<PathBuf>,
+    },
+    /// Run formal verification harnesses (Kani) and record proof status & cache.
+    Verify {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Verification backend (defaults to `[verify].backend` or `"kani"`).
+        #[arg(long)]
+        backend: Option<String>,
+        /// Write updated `contracts-manifest.json` with proof results to this path.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Kani loop unwind bound (marks proofs as `bounded_proved`).
+        #[arg(long)]
+        unwind: Option<u32>,
+        /// Per-harness execution timeout in seconds.
+        #[arg(long)]
+        timeout_secs: Option<u64>,
+        /// Ignore cached proof results and force re-verification.
+        #[arg(long)]
+        no_cache: bool,
+        /// Fail if any contracted function/method is not proved.
+        #[arg(long)]
+        require_proved: bool,
+        /// Accept `bounded_proved` status when `--require-proved` is active.
+        #[arg(long)]
+        allow_bounded: bool,
+        /// Include private functions/methods when generating and running harnesses.
+        #[arg(long)]
+        include_private: bool,
+        /// Fall back to `kani::any::<T>()` for unknown parameter types.
+        #[arg(long)]
+        arbitrary: bool,
+        /// Bind generic type parameter to a concrete type (`T=u32`), repeatable.
+        #[arg(long = "type-binding", value_name = "PARAM=TYPE")]
+        type_binding: Vec<String>,
+        #[arg(long, value_enum, default_value = "text")]
+        format: CliFormat,
+        /// Output path for generated Kani harness file.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Override Kani driver binary (e.g., `/path/to/cargo-kani` or mock shim).
+        #[arg(long)]
+        kani_bin: Option<PathBuf>,
     },
     /// Map inputs, outputs, contracts, and caller->callee boundaries across the workspace.
     Map {
@@ -237,6 +295,9 @@ fn run(cmd: InnerCmd) -> Result<ExitCode, String> {
             deny_unchecked_calls,
             warn_io_gaps,
             warn_opaque_entries,
+            require_proved,
+            allow_bounded,
+            manifest_in,
         } => cmd_check(
             &root,
             config.as_deref(),
@@ -253,6 +314,47 @@ fn run(cmd: InnerCmd) -> Result<ExitCode, String> {
             deny_unchecked_calls,
             warn_io_gaps,
             warn_opaque_entries,
+            require_proved,
+            allow_bounded,
+            manifest_in.as_deref(),
+        ),
+        InnerCmd::Verify {
+            root,
+            config,
+            backend,
+            manifest,
+            unwind,
+            timeout_secs,
+            no_cache,
+            require_proved,
+            allow_bounded,
+            include_private,
+            arbitrary,
+            type_binding,
+            format,
+            output,
+            kani_bin,
+        } => cmd_verify(
+            &root,
+            config.as_deref(),
+            backend.as_deref(),
+            manifest.as_deref(),
+            unwind,
+            timeout_secs,
+            no_cache,
+            require_proved,
+            allow_bounded,
+            include_private,
+            arbitrary,
+            &type_binding,
+            match format {
+                CliFormat::Text => OutputFormat::Text,
+                CliFormat::Json => OutputFormat::Json,
+                CliFormat::Github => OutputFormat::Github,
+                CliFormat::Sarif => OutputFormat::Sarif,
+            },
+            output.as_deref(),
+            kani_bin.as_deref(),
         ),
         InnerCmd::Map {
             root,
@@ -368,6 +470,14 @@ fn cmd_init(root: &Path, with_ci: bool, force: bool) -> Result<ExitCode, String>
     Ok(ExitCode::SUCCESS)
 }
 
+fn resolve_under_root(root: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_check(
     root: &Path,
@@ -380,6 +490,9 @@ fn cmd_check(
     deny_unchecked_calls: bool,
     warn_io_gaps: bool,
     warn_opaque_entries: bool,
+    require_proved: bool,
+    allow_bounded: bool,
+    manifest_in: Option<&Path>,
 ) -> Result<ExitCode, String> {
     let cfg = RattleConfig::load_or_default(root, config_path)?;
     let scope = if strict { Some(Scope::All) } else { None };
@@ -389,6 +502,61 @@ fn cmd_check(
     };
 
     let mut scan = scan_workspace(root, &cfg, scope, changed.as_ref())?;
+
+    if let Some(m_in) = manifest_in {
+        let raw = read_to_string_bounded(m_in, MAX_JSON_BYTES)?;
+        let prior = ContractManifest::from_json(&raw)
+            .map_err(|e| format!("invalid manifest JSON {}: {e}", m_in.display()))?;
+        let proof_by_id: BTreeMap<String, ProofInfo> = prior
+            .items
+            .into_iter()
+            .map(|item| (item.id, item.proof))
+            .collect();
+        let mut merged_items = scan.manifest.items;
+        for item in &mut merged_items {
+            if let Some(proof) = proof_by_id.get(&item.id) {
+                item.proof = proof.clone();
+            }
+        }
+        scan.manifest = ContractManifest::new(
+            scan.manifest.workspace_root,
+            merged_items,
+            scan.manifest.summary.tautology_warnings,
+            scan.manifest.summary.opaque_violations,
+        );
+    }
+
+    if require_proved || cfg.verify.require_proved {
+        for item in &scan.manifest.items {
+            if item.status != ContractStatus::Contracted
+                || !matches!(item.kind, ItemKind::Fn | ItemKind::Method)
+            {
+                continue;
+            }
+            let ok = item.proof.status == ProofStatus::Proved
+                || (allow_bounded && item.proof.status == ProofStatus::BoundedProved);
+            if !ok {
+                scan.diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    rule: "proof_required".to_owned(),
+                    item_id: item.id.clone(),
+                    file: item.file.clone(),
+                    line: item.line,
+                    message: format!(
+                        "contracted item `{}` has proof status `{}` (expected `proved`{})",
+                        item.id,
+                        item.proof.status.as_str(),
+                        if allow_bounded {
+                            " or `bounded_proved`"
+                        } else {
+                            ""
+                        }
+                    ),
+                    baseline_eligible: false,
+                });
+            }
+        }
+    }
 
     if deny_unchecked_calls || warn_io_gaps || warn_opaque_entries {
         let map = build_boundary_map(&scan.manifest);
@@ -558,7 +726,7 @@ fn cmd_manifest(
     Ok(ExitCode::SUCCESS)
 }
 
-fn write_manifest(manifest: &ContractManifest, path: &Path) -> Result<(), String> {
+pub(crate) fn write_manifest(manifest: &ContractManifest, path: &Path) -> Result<(), String> {
     let json = manifest
         .to_json_pretty()
         .map_err(|e| format!("failed serializing manifest: {e}"))?;
@@ -630,6 +798,7 @@ fn cmd_codegen(
     let opts = codegen::CodegenOptions {
         arbitrary,
         type_bindings: parse_type_bindings(type_binding)?,
+        unwind: None,
     };
     let mut manifest = match manifest_path {
         Some(mp) => {
@@ -691,6 +860,67 @@ fn cmd_codegen(
     Ok(ExitCode::SUCCESS)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn cmd_verify(
+    root: &Path,
+    config_path: Option<&Path>,
+    backend: Option<&str>,
+    manifest_out: Option<&Path>,
+    unwind: Option<u32>,
+    timeout_secs: Option<u64>,
+    no_cache: bool,
+    require_proved: bool,
+    allow_bounded: bool,
+    include_private: bool,
+    arbitrary: bool,
+    type_binding: &[String],
+    format: OutputFormat,
+    output: Option<&Path>,
+    kani_bin: Option<&Path>,
+) -> Result<ExitCode, String> {
+    let cfg = RattleConfig::load_or_default(root, config_path)?;
+    let mut merged_bindings = cfg.verify.type_bindings.clone();
+    merged_bindings.extend(parse_type_bindings(type_binding)?);
+
+    let harness_path = output
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| resolve_under_root(root, &cfg.verify.harness_path));
+    let cache_path = resolve_under_root(root, &cfg.verify.cache_path);
+    let opts = verify::VerifyOptions {
+        backend: backend
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| cfg.verify.backend.clone()),
+        harness_path,
+        cache_path,
+        manifest_out: manifest_out.map(Path::to_path_buf),
+        unwind: unwind.or(cfg.verify.unwind),
+        timeout_secs: timeout_secs.unwrap_or(cfg.verify.timeout_secs),
+        no_cache,
+        require_proved: require_proved || cfg.verify.require_proved,
+        allow_bounded,
+        include_private,
+        arbitrary: arbitrary || cfg.verify.arbitrary,
+        type_bindings: merged_bindings,
+        kani_bin: kani_bin
+            .map(Path::to_path_buf)
+            .or_else(|| cfg.verify.kani_bin.clone()),
+    };
+
+    let result = verify::run_kani_verify(root, &cfg, &opts)?;
+    let rendered = render_diagnostics(&result.diagnostics, &result.manifest.summary, format)?;
+    print!("{rendered}");
+
+    let has_errors = result
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == Severity::Error);
+    if has_errors {
+        Ok(ExitCode::from(1))
+    } else {
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
 fn cmd_doctor(root: &Path) -> Result<ExitCode, String> {
     println!(
         "rattle-contracts doctor (v{}) — {}",
@@ -740,6 +970,17 @@ fn cmd_doctor(root: &Path) -> Result<ExitCode, String> {
             "not found (defaults active; run `cargo rattle-contracts init`)"
         }
     );
+    match RattleConfig::load_or_default(root, None) {
+        Ok(cfg) => println!(
+            "[info] [verify]: backend={} harness_path={} cache_path={} timeout_secs={} require_proved={}",
+            cfg.verify.backend,
+            cfg.verify.harness_path.display(),
+            cfg.verify.cache_path.display(),
+            cfg.verify.timeout_secs,
+            cfg.verify.require_proved,
+        ),
+        Err(e) => println!("[warn] [verify]: config error ({e})"),
+    }
     let baseline_exists = root.join("rattle-baseline.json").exists();
     println!(
         "[info] rattle-baseline.json: {}",

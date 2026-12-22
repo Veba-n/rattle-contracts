@@ -1,6 +1,6 @@
 # Adoption Cookbook
 
-Copy-pasteable recipes for adopting `rattle-contracts` (`0.4.1`) in greenfield libraries, 50k-LOC legacy repositories, multi-crate workspaces, `#![no_std]` firmware, `async`/`unsafe` code, property/formal testing, and GitHub Actions CI.
+Copy-pasteable recipes for adopting `rattle-contracts` (`0.5.0`) in greenfield libraries, 50k-LOC legacy repositories, multi-crate workspaces, `#![no_std]` firmware, `async`/`unsafe` code, property & formal Kani verification (`verify`), and GitHub Actions CI.
 
 ---
 
@@ -15,7 +15,7 @@ edition = "2021"
 rust-version = "1.71"
 
 [dependencies]
-rattle-contracts = "0.4.1"
+rattle-contracts = "0.5.0"
 ```
 
 ```rust
@@ -82,8 +82,8 @@ Adopting contracts in a large existing codebase works best as a staged ratchet i
   1. Enable `--deny-unchecked-calls --warn-opaque-entries --warn-io-gaps` to surface uncontracted internal callees and missing postconditions.
   2. Run `cargo rattle-contracts baseline --update` in PRs that add contracts so `rattle-baseline.json` strictly shrinks (`allow_growth = false`).
 - **Phase 4 — Property Testing, Formal Proofs & Code Scanning:**
-  1. Generate `proptest` suites (`cargo rattle-contracts proptest -o tests/rattle_proptests.rs`) and optional `kani` harnesses.
-  2. Upload `--format sarif` reports to GitHub Code Scanning and track PR diffs via `cargo rattle-contracts diff`.
+  1. Generate `proptest` suites (`cargo rattle-contracts proptest -o tests/rattle_proptests.rs`) and run formal Kani verification (`cargo rattle-contracts verify --require-proved --manifest target/proved.json`).
+  2. Upload `--format sarif` reports to GitHub Code Scanning, gate manifests with `check --manifest-in target/proved.json --require-proved`, and track PR diffs via `cargo rattle-contracts diff`.
 
 ### Multi-Crate Cargo Workspace Ratchet
 
@@ -134,7 +134,7 @@ cargo rattle-contracts baseline --update
 
 ```toml
 [dependencies]
-rattle-contracts = { version = "0.4.1", default-features = false, features = [
+rattle-contracts = { version = "0.5.0", default-features = false, features = [
   "runtime-checks",
   "audit-only",
   "custom-handler",
@@ -177,7 +177,7 @@ Targets with native `target_has_atomic = "ptr"` can use `custom-handler` without
 
 ```toml
 [dependencies]
-rattle-contracts = { version = "0.4.1", default-features = false, features = [
+rattle-contracts = { version = "0.5.0", default-features = false, features = [
   "runtime-checks-debug",
   "custom-handler",
   "tracing",
@@ -288,6 +288,38 @@ cargo rattle-contracts proptest --arbitrary --type-binding T=u32 -o tests/rattle
 # Generate #[cfg(kani)] harnesses
 cargo rattle-contracts kani --arbitrary --type-binding T=u32 -o tests/rattle_kani.rs
 cargo kani
+
+# End-to-end cached formal verification + proof gate (v0.5.0)
+cargo rattle-contracts verify \
+  --root examples/bank_account \
+  --require-proved \
+  --manifest target/bank-account-proved.json \
+  --format text
+
+# Gate an existing manifest in check (add --allow-bounded if --unwind is required)
+cargo rattle-contracts check \
+  --root examples/bank_account \
+  --manifest-in target/bank-account-proved.json \
+  --require-proved
+```
+
+To enable Mode A `#[cfg(kani)]` lowering inside contracted functions (`kani::assume` for `requires`, `kani::assert` for `ensures`/`invariant`, plus `kani::cover!("rattle_post_reachable")`), enable the `kani` feature in `Cargo.toml`:
+
+```toml
+[features]
+kani = ["rattle-contracts/kani"]
+```
+
+And configure defaults in `rattle.toml`:
+
+```toml
+[verify]
+backend = "kani"
+harness_path = "tests/rattle_kani.rs"
+cache_path = "target/rattle-proof-cache.json"
+unwind = 16
+timeout_secs = 120
+require_proved = false
 ```
 
 **Practical tips for generated tests:**
@@ -380,12 +412,10 @@ jobs:
 
 ---
 
-## 8. Cross-Platform Tips (Windows & macOS) & `v0.4.1` Notes
+## 8. Cross-Platform Tips (Windows & macOS) & `v0.5.0` Notes
 
 - **Windows & macOS path normalization:** `cargo-rattle-contracts` strips canonicalized and Windows verbatim (`\\?\`) prefixes, converts `\` to `/`, and runs `git -C <root> -c core.quotepath=false diff --name-only --relative ...` so `rattle-baseline.json`, `contracts-manifest.json`, and `--changed-since` work identically across Linux, macOS, and Windows.
 - **SARIF redirection on Windows PowerShell:** Prefer `cargo rattle-contracts check --format sarif | Out-File -Encoding utf8 target/rattle.sarif` (or run under `shell: bash` in GitHub Actions) so BOM/UTF-16 encoding issues do not break `upload-sarif@v3`.
-- **`v0.4.1` highlights:**
-  - Edition 2021 `unsafe fn` contract lowering and elided-lifetime reference returns (`&str`, `Option<&T>`) now compile cleanly inside the `__rattle_call_once` wrapper.
-  - Nightly `core-contracts` guards against emitting `#[::core::contracts::ensures]` on `async fn`.
-  - `proptest` and `kani` codegen respects `[lib].name` over `[package].name`, lowers `implies(a, b)` safely, and omits `Invariant::check_invariant` calls (with a `// NOTE: skipped` comment) when `rattle-contracts` is absent from `Cargo.toml`.
-  - `rattle-lint` supports `RATTLE_LINT_SKIP_CRATES` and `RATTLE_LINT_DENY=1`.
+- **`v0.5.0` highlights:**
+  - Mode A `#[cfg(kani)]` lowering (`kani` feature) maps `requires` -> `kani::assume`, `ensures`/`invariant`/`loop_invariant` -> `kani::assert`, and emits `kani::cover!("rattle_post_reachable")` to catch vacuous contracts.
+  - `cargo rattle-contracts verify` executes Kani harnesses, caches proofs with a transitive FNV-1a key, records `ProofStatus` in `contracts-manifest.json`, and enforces `--require-proved` (with `check --require-proved [--allow-bounded]` and blocking CI via `.github/workflows/kani.yml`).

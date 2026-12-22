@@ -122,6 +122,59 @@ fn emit_type_invariant_check(
     }
 }
 
+fn emit_kani_check(kind_ident: &str, clause: &Clause) -> TokenStream {
+    let expr = &clause.expr;
+    if kind_ident == "Requires" {
+        return quote_spanned! {clause.span=>
+            #[allow(
+                clippy::nonminimal_bool,
+                clippy::overly_complex_bool_expr,
+                clippy::neg_cmp_op_on_partial_ord,
+                clippy::bool_comparison,
+                unused_parens
+            )]
+            kani::assume(#expr);
+        };
+    }
+    let assert_msg = match &clause.message {
+        Some(m) => quote!(#m),
+        None => {
+            let label = match kind_ident {
+                "Ensures" => "ensures",
+                "Invariant" => "invariant",
+                "LoopInvariant" => "loop_invariant",
+                _ => "contract",
+            };
+            let fallback = format!("rattle {label} failed: {}", clause.rendered);
+            quote!(#fallback)
+        }
+    };
+    quote_spanned! {clause.span=>
+        #[allow(
+            clippy::nonminimal_bool,
+            clippy::overly_complex_bool_expr,
+            clippy::neg_cmp_op_on_partial_ord,
+            clippy::bool_comparison,
+            unused_parens
+        )]
+        kani::assert(#expr, #assert_msg);
+    }
+}
+
+fn emit_kani_type_invariant_check(
+    kind_label: &str,
+    target: TokenStream,
+    span: Span,
+) -> TokenStream {
+    let msg = format!("rattle invariant failed: type invariant ({kind_label})");
+    quote_spanned! {span=>
+        kani::assert(
+            ::rattle_contracts::__core::Invariant::check_invariant(#target),
+            #msg,
+        );
+    }
+}
+
 #[derive(Clone, Copy)]
 enum SelfReceiver {
     None,
@@ -330,6 +383,8 @@ fn lower_fn_with_type_invariant(
 
     let mut entry_checks = Vec::new();
     let mut exit_checks = Vec::new();
+    let mut kani_entry_checks = Vec::new();
+    let mut kani_exit_checks = Vec::new();
 
     if check_type_invariant {
         match self_recv {
@@ -346,6 +401,18 @@ fn lower_fn_with_type_invariant(
                     quote!(self),
                     item_fn.sig.span(),
                 ));
+                if cfg!(feature = "kani") {
+                    kani_entry_checks.push(emit_kani_type_invariant_check(
+                        "entry",
+                        quote!(self),
+                        item_fn.sig.span(),
+                    ));
+                    kani_exit_checks.push(emit_kani_type_invariant_check(
+                        "exit",
+                        quote!(self),
+                        item_fn.sig.span(),
+                    ));
+                }
             }
             SelfReceiver::Owned => {
                 entry_checks.push(emit_type_invariant_check(
@@ -354,6 +421,13 @@ fn lower_fn_with_type_invariant(
                     quote!(&self),
                     item_fn.sig.span(),
                 ));
+                if cfg!(feature = "kani") {
+                    kani_entry_checks.push(emit_kani_type_invariant_check(
+                        "entry",
+                        quote!(&self),
+                        item_fn.sig.span(),
+                    ));
+                }
             }
             SelfReceiver::None => {}
         }
@@ -366,6 +440,13 @@ fn lower_fn_with_type_invariant(
                     item_fn.sig.span(),
                 );
                 exit_checks.push(check);
+                if cfg!(feature = "kani") {
+                    kani_exit_checks.push(emit_kani_type_invariant_check(
+                        "constructor exit",
+                        quote!(&ret),
+                        item_fn.sig.span(),
+                    ));
+                }
             }
             ReturnSelfKind::Option => {
                 let check = emit_type_invariant_check(
@@ -379,6 +460,18 @@ fn lower_fn_with_type_invariant(
                         #check
                     }
                 });
+                if cfg!(feature = "kani") {
+                    let kani_check = emit_kani_type_invariant_check(
+                        "constructor exit",
+                        quote!(__rattle_ok),
+                        item_fn.sig.span(),
+                    );
+                    kani_exit_checks.push(quote! {
+                        if let ::core::option::Option::Some(ref __rattle_ok) = ret {
+                            #kani_check
+                        }
+                    });
+                }
             }
             ReturnSelfKind::Result => {
                 let check = emit_type_invariant_check(
@@ -392,6 +485,18 @@ fn lower_fn_with_type_invariant(
                         #check
                     }
                 });
+                if cfg!(feature = "kani") {
+                    let kani_check = emit_kani_type_invariant_check(
+                        "constructor exit",
+                        quote!(__rattle_ok),
+                        item_fn.sig.span(),
+                    );
+                    kani_exit_checks.push(quote! {
+                        if let ::core::result::Result::Ok(ref __rattle_ok) = ret {
+                            #kani_check
+                        }
+                    });
+                }
             }
             ReturnSelfKind::None => {}
         }
@@ -403,14 +508,23 @@ fn lower_fn_with_type_invariant(
             SelfReceiver::Ref | SelfReceiver::MutRef | SelfReceiver::Owned
         ) {
             entry_checks.push(emit_check("Invariant", &fn_name, inv));
+            if cfg!(feature = "kani") {
+                kani_entry_checks.push(emit_kani_check("Invariant", inv));
+            }
         }
         if matches!(self_recv, SelfReceiver::Ref | SelfReceiver::MutRef) {
             exit_checks.push(emit_check("Invariant", &fn_name, inv));
+            if cfg!(feature = "kani") {
+                kani_exit_checks.push(emit_kani_check("Invariant", inv));
+            }
         }
     }
 
     for req in &contracts.requires {
         entry_checks.push(emit_check("Requires", &fn_name, req));
+        if cfg!(feature = "kani") {
+            kani_entry_checks.push(emit_kani_check("Requires", req));
+        }
     }
 
     let old_bindings: Vec<TokenStream> = old_extractor
@@ -430,6 +544,9 @@ fn lower_fn_with_type_invariant(
 
     for ens in &contracts.ensures {
         exit_checks.push(emit_check("Ensures", &fn_name, ens));
+        if cfg!(feature = "kani") {
+            kani_exit_checks.push(emit_kani_check("Ensures", ens));
+        }
     }
 
     let needs_old = !old_bindings.is_empty();
@@ -473,7 +590,79 @@ fn lower_fn_with_type_invariant(
         }
     };
 
-    let mut new_block: Block = if !needs_old {
+    let mut new_block: Block = if cfg!(feature = "kani") {
+        let kani_entry_stmt = if kani_entry_checks.is_empty() {
+            quote!()
+        } else {
+            quote! {
+                #[cfg(kani)]
+                {
+                    #(#kani_entry_checks)*
+                }
+            }
+        };
+        let kani_exit_stmt = if kani_exit_checks.is_empty() {
+            quote!()
+        } else {
+            quote! {
+                #[cfg(kani)]
+                {
+                    #(#kani_exit_checks)*
+                }
+            }
+        };
+        if !needs_old {
+            syn::parse_quote!({
+                #kani_entry_stmt
+                #[cfg(not(kani))]
+                if ::rattle_contracts::__core::CHECKS_ENABLED {
+                    #(#entry_checks)*
+                }
+                #body_call
+                #kani_exit_stmt
+                #[cfg(not(kani))]
+                if ::rattle_contracts::__core::CHECKS_ENABLED {
+                    #(#exit_checks)*
+                }
+                ret
+            })
+        } else {
+            let old_tuple_idents: Vec<&syn::Ident> =
+                old_extractor.bindings.iter().map(|b| &b.ident).collect();
+            let old_none_tuple: Vec<TokenStream> = old_extractor
+                .bindings
+                .iter()
+                .map(|_| quote!(::core::option::Option::None))
+                .collect();
+            syn::parse_quote!({
+                #[cfg(kani)]
+                let (#(#old_tuple_idents,)*) = {
+                    #(#kani_entry_checks)*
+                    #(#old_bindings)*
+                    (#(#old_tuple_idents,)*)
+                };
+                #[cfg(not(kani))]
+                let (#(#old_tuple_idents,)*) = if ::rattle_contracts::__core::CHECKS_ENABLED {
+                    #(#entry_checks)*
+                    #(#old_bindings)*
+                    (#(::core::option::Option::Some(#old_tuple_idents),)*)
+                } else {
+                    (#(#old_none_tuple,)*)
+                };
+                #body_call
+                #kani_exit_stmt
+                #[cfg(not(kani))]
+                if ::rattle_contracts::__core::CHECKS_ENABLED {
+                    #(
+                        let #old_tuple_idents = #old_tuple_idents
+                            .expect("rattle internal error: old() snapshot missing when checks enabled");
+                    )*
+                    #(#exit_checks)*
+                }
+                ret
+            })
+        }
+    } else if !needs_old {
         syn::parse_quote!({
             if ::rattle_contracts::__core::CHECKS_ENABLED {
                 #(#entry_checks)*
@@ -514,6 +703,12 @@ fn lower_fn_with_type_invariant(
 
     inject_hir_marker(&mut new_block, "__RATTLE_MARKER_CONTRACT");
     *item_fn.block = new_block;
+
+    if cfg!(feature = "kani") {
+        item_fn
+            .attrs
+            .push(syn::parse_quote!(#[allow(unknown_lints, unexpected_cfgs)]));
+    }
 
     #[cfg(feature = "core-contracts")]
     {
@@ -790,19 +985,46 @@ impl LoopInvariantRewriter {
             depth: 0,
         };
         cr.visit_block_mut(body);
-        let checks: Vec<TokenStream> = invs
-            .iter()
-            .map(|c| emit_check("LoopInvariant", &self.fn_name, c))
-            .collect();
+        let checks_block = emit_loop_checks_block(&self.fn_name, invs);
         let inner_stmts = &body.stmts;
         *body = syn::parse_quote!({
             #iter_lifetime: {
                 #(#inner_stmts)*
             }
+            #checks_block
+        });
+    }
+}
+
+fn emit_loop_checks_block(fn_name: &str, invs: &[Clause]) -> TokenStream {
+    let checks: Vec<TokenStream> = invs
+        .iter()
+        .map(|c| emit_check("LoopInvariant", fn_name, c))
+        .collect();
+    if cfg!(feature = "kani") {
+        let kani_checks: Vec<TokenStream> = invs
+            .iter()
+            .map(|c| emit_kani_check("LoopInvariant", c))
+            .collect();
+        quote! {
+            #[allow(unknown_lints, unexpected_cfgs)]
+            {
+                #[cfg(kani)]
+                {
+                    #(#kani_checks)*
+                }
+                #[cfg(not(kani))]
+                if ::rattle_contracts::__core::CHECKS_ENABLED {
+                    #(#checks)*
+                }
+            }
+        }
+    } else {
+        quote! {
             if ::rattle_contracts::__core::CHECKS_ENABLED {
                 #(#checks)*
             }
-        });
+        }
     }
 }
 
@@ -834,20 +1056,13 @@ impl VisitMut for LoopInvariantRewriter {
             _ => unreachable!(),
         }
 
-        let checks: Vec<TokenStream> = invs
-            .iter()
-            .map(|c| emit_check("LoopInvariant", &self.fn_name, c))
-            .collect();
+        let checks_block = emit_loop_checks_block(&self.fn_name, &invs);
         let loop_expr = expr.clone();
         *expr = syn::parse_quote!({
-            if ::rattle_contracts::__core::CHECKS_ENABLED {
-                #(#checks)*
-            }
+            #checks_block
             #[allow(unused_labels)]
             let __rattle_loop_val = #loop_expr;
-            if ::rattle_contracts::__core::CHECKS_ENABLED {
-                #(#checks)*
-            }
+            #checks_block
             __rattle_loop_val
         });
     }

@@ -17,12 +17,23 @@ const MAX_TYPE_DEPTH: usize = 16;
 pub struct CodegenOptions {
     pub arbitrary: bool,
     pub type_bindings: BTreeMap<String, String>,
+    pub unwind: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedHarness {
+    pub item_id: String,
+    pub harness_name: Option<String>,
+    pub skip_reason: Option<String>,
+    pub invariant_checked: bool,
+    pub ctor_item_id: Option<String>,
 }
 
 pub struct GeneratedSuite {
     pub code: String,
     pub generated: usize,
     pub skipped: usize,
+    pub harnesses: Vec<GeneratedHarness>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -594,6 +605,7 @@ pub fn generate_proptest_suite_with_options(
         code: out,
         generated,
         skipped,
+        harnesses: Vec::new(),
     })
 }
 
@@ -628,6 +640,7 @@ pub fn generate_kani_harnesses_with_options(
     let mut used_names = BTreeSet::new();
     let mut generated = 0usize;
     let mut skipped = 0usize;
+    let mut harnesses = Vec::new();
 
     for item in &manifest.items {
         if !matches!(item.kind, ItemKind::Fn | ItemKind::Method)
@@ -639,36 +652,61 @@ pub fn generate_kani_harnesses_with_options(
             continue;
         }
         if item.requires.is_empty() && item.ensures.is_empty() {
+            let reason = "no requires/ensures clauses".to_owned();
             skipped += 1;
-            skipped_notes.push(format!(
-                "// SKIPPED `{}`: no requires/ensures clauses",
-                item.id
-            ));
+            skipped_notes.push(format!("// SKIPPED `{}`: {reason}", item.id));
+            harnesses.push(GeneratedHarness {
+                item_id: item.id.clone(),
+                harness_name: None,
+                skip_reason: Some(reason),
+                invariant_checked: false,
+                ctor_item_id: None,
+            });
             continue;
         }
         if let Some(reason) = fn_qualifier_skip_reason(&item.signature) {
             skipped += 1;
             skipped_notes.push(format!("// SKIPPED `{}`: {reason}", item.id));
+            harnesses.push(GeneratedHarness {
+                item_id: item.id.clone(),
+                harness_name: None,
+                skip_reason: Some(reason.to_owned()),
+                invariant_checked: false,
+                ctor_item_id: None,
+            });
             continue;
         }
         if let Some(missing) = missing_generic_bindings(&item.generics, &opts.type_bindings) {
-            skipped += 1;
-            skipped_notes.push(format!(
-                "// SKIPPED `{}`: generic parameter(s) [{}] require --type-binding T=<Type>",
-                item.id,
+            let reason = format!(
+                "generic parameter(s) [{}] require --type-binding T=<Type>",
                 missing.join(", ")
-            ));
+            );
+            skipped += 1;
+            skipped_notes.push(format!("// SKIPPED `{}`: {reason}", item.id));
+            harnesses.push(GeneratedHarness {
+                item_id: item.id.clone(),
+                harness_name: None,
+                skip_reason: Some(reason),
+                invariant_checked: false,
+                ctor_item_id: None,
+            });
             continue;
         }
 
         let self_param = item.inputs.iter().find(|p| p.is_self);
         if let Some(sp) = self_param {
             let Some((owner_id, method_name)) = item.id.rsplit_once("::") else {
+                let reason =
+                    "no compatible constructor (new/with_capacity/default) discovered".to_owned();
                 skipped += 1;
-                skipped_notes.push(format!(
-                    "// SKIPPED `{}`: no compatible constructor (new/with_capacity/default) discovered",
-                    item.id
-                ));
+                skipped_notes.push(format!("// SKIPPED `{}`: {reason}", item.id));
+                harnesses.push(GeneratedHarness {
+                    item_id: item.id.clone(),
+                    harness_name: None,
+                    skip_reason: Some(reason),
+                    invariant_checked: false,
+                    ctor_item_id: None,
+                });
                 continue;
             };
 
@@ -685,11 +723,17 @@ pub fn generate_kani_harnesses_with_options(
             }
 
             let Some(ctor_plan) = ctor_plan else {
+                let reason =
+                    "no compatible constructor (new/with_capacity/default) discovered".to_owned();
                 skipped += 1;
-                skipped_notes.push(format!(
-                    "// SKIPPED `{}`: no compatible constructor (new/with_capacity/default) discovered",
-                    item.id
-                ));
+                skipped_notes.push(format!("// SKIPPED `{}`: {reason}", item.id));
+                harnesses.push(GeneratedHarness {
+                    item_id: item.id.clone(),
+                    harness_name: None,
+                    skip_reason: Some(reason),
+                    invariant_checked: false,
+                    ctor_item_id: None,
+                });
                 continue;
             };
 
@@ -709,12 +753,17 @@ pub fn generate_kani_harnesses_with_options(
                     }
                 }
             }
-            if let Some(reason) = unsupported_ty {
+            if let Some(ty_desc) = unsupported_ty {
+                let reason = format!("unsupported Kani symbolic type ({ty_desc})");
                 skipped += 1;
-                skipped_notes.push(format!(
-                    "// SKIPPED `{}`: unsupported Kani symbolic type ({reason})",
-                    item.id
-                ));
+                skipped_notes.push(format!("// SKIPPED `{}`: {reason}", item.id));
+                harnesses.push(GeneratedHarness {
+                    item_id: item.id.clone(),
+                    harness_name: None,
+                    skip_reason: Some(reason),
+                    invariant_checked: false,
+                    ctor_item_id: Some(ctor_plan.item_id),
+                });
                 continue;
             }
 
@@ -760,12 +809,17 @@ pub fn generate_kani_harnesses_with_options(
                     }
                 }
             }
-            if let Some(reason) = lower_err {
+            if let Some(err_desc) = lower_err {
+                let reason = format!("failed lowering expression ({err_desc})");
                 skipped += 1;
-                skipped_notes.push(format!(
-                    "// SKIPPED `{}`: failed lowering expression ({reason})",
-                    item.id
-                ));
+                skipped_notes.push(format!("// SKIPPED `{}`: {reason}", item.id));
+                harnesses.push(GeneratedHarness {
+                    item_id: item.id.clone(),
+                    harness_name: None,
+                    skip_reason: Some(reason),
+                    invariant_checked: false,
+                    ctor_item_id: Some(ctor_plan.item_id),
+                });
                 continue;
             }
 
@@ -775,8 +829,16 @@ pub fn generate_kani_harnesses_with_options(
                 &mut used_names,
             );
             let has_inv = invariant_types.contains(&strip_owner_generics(owner_id));
+            let invariant_checked = has_inv && sp.is_ref && allow_rattle_invariant;
 
             generated += 1;
+            harnesses.push(GeneratedHarness {
+                item_id: item.id.clone(),
+                harness_name: Some(harness_name.clone()),
+                skip_reason: None,
+                invariant_checked,
+                ctor_item_id: Some(ctor_plan.item_id),
+            });
             let _ = writeln!(body, "    // Kani contract equivalent for `{}`:", item.id);
             for req in &kani_reqs {
                 let _ = writeln!(body, "    // #[kani::requires({req})]");
@@ -785,6 +847,9 @@ pub fn generate_kani_harnesses_with_options(
                 let _ = writeln!(body, "    // #[kani::ensures(|result| {ens})]");
             }
             let _ = writeln!(body, "    #[kani::proof]");
+            if let Some(unwind) = opts.unwind {
+                let _ = writeln!(body, "    #[kani::unwind({unwind})]");
+            }
             let _ = writeln!(body, "    fn {harness_name}() {{");
             for decl in &ctor_plan.decls {
                 let _ = writeln!(body, "        {decl}");
@@ -828,6 +893,10 @@ pub fn generate_kani_harnesses_with_options(
                 "        let ret = __self.{method_name}{method_turbofish}({});",
                 call_args.join(", ")
             );
+            let _ = writeln!(
+                body,
+                "        kani::cover!(true, \"rattle_post_reachable\");"
+            );
             for ens in &kani_enss {
                 let _ = writeln!(
                     body,
@@ -867,12 +936,17 @@ pub fn generate_kani_harnesses_with_options(
                 }
             }
         }
-        if let Some(reason) = unsupported_ty {
+        if let Some(ty_desc) = unsupported_ty {
+            let reason = format!("unsupported Kani symbolic type ({ty_desc})");
             skipped += 1;
-            skipped_notes.push(format!(
-                "// SKIPPED `{}`: unsupported Kani symbolic type ({reason})",
-                item.id
-            ));
+            skipped_notes.push(format!("// SKIPPED `{}`: {reason}", item.id));
+            harnesses.push(GeneratedHarness {
+                item_id: item.id.clone(),
+                harness_name: None,
+                skip_reason: Some(reason),
+                invariant_checked: false,
+                ctor_item_id: None,
+            });
             continue;
         }
 
@@ -917,16 +991,28 @@ pub fn generate_kani_harnesses_with_options(
                 }
             }
         }
-        if let Some(reason) = lower_err {
+        if let Some(err_desc) = lower_err {
+            let reason = format!("failed lowering expression ({err_desc})");
             skipped += 1;
-            skipped_notes.push(format!(
-                "// SKIPPED `{}`: failed lowering expression ({reason})",
-                item.id
-            ));
+            skipped_notes.push(format!("// SKIPPED `{}`: {reason}", item.id));
+            harnesses.push(GeneratedHarness {
+                item_id: item.id.clone(),
+                harness_name: None,
+                skip_reason: Some(reason),
+                invariant_checked: false,
+                ctor_item_id: None,
+            });
             continue;
         }
 
         generated += 1;
+        harnesses.push(GeneratedHarness {
+            item_id: item.id.clone(),
+            harness_name: Some(harness_name.clone()),
+            skip_reason: None,
+            invariant_checked: false,
+            ctor_item_id: None,
+        });
         let _ = writeln!(body, "    // Kani contract equivalent for `{}`:", item.id);
         for req in &kani_reqs {
             let _ = writeln!(body, "    // #[kani::requires({req})]");
@@ -935,6 +1021,9 @@ pub fn generate_kani_harnesses_with_options(
             let _ = writeln!(body, "    // #[kani::ensures(|result| {ens})]");
         }
         let _ = writeln!(body, "    #[kani::proof]");
+        if let Some(unwind) = opts.unwind {
+            let _ = writeln!(body, "    #[kani::unwind({unwind})]");
+        }
         let _ = writeln!(body, "    fn {harness_name}() {{");
         for decl in &decls {
             let _ = writeln!(body, "        {decl}");
@@ -949,6 +1038,10 @@ pub fn generate_kani_harnesses_with_options(
             body,
             "        let ret = {call_path}({});",
             call_args.join(", ")
+        );
+        let _ = writeln!(
+            body,
+            "        kani::cover!(true, \"rattle_post_reachable\");"
         );
         for ens in &kani_enss {
             let _ = writeln!(
@@ -988,6 +1081,7 @@ pub fn generate_kani_harnesses_with_options(
         code: out,
         generated,
         skipped,
+        harnesses,
     })
 }
 
@@ -1001,6 +1095,7 @@ struct ProptestCtorPlan {
 }
 
 struct KaniCtorPlan {
+    item_id: String,
     call_path: String,
     ret_kind: CtorReturn,
     decls: Vec<String>,
@@ -1110,6 +1205,7 @@ fn build_kani_ctor_plan(
     }
 
     Some(KaniCtorPlan {
+        item_id: cand.item.id.clone(),
         call_path: build_call_path(crate_ident, cand.item, bindings),
         ret_kind: cand.ret_kind,
         decls,
@@ -1118,7 +1214,7 @@ fn build_kani_ctor_plan(
     })
 }
 
-fn collect_invariant_types(manifest: &ContractManifest) -> BTreeSet<String> {
+pub(crate) fn collect_invariant_types(manifest: &ContractManifest) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for item in &manifest.items {
         if matches!(item.kind, ItemKind::Struct | ItemKind::Enum) && !item.invariants.is_empty() {
@@ -1184,7 +1280,7 @@ fn normalize_owner_key(owner_id: &str) -> String {
     owner_id.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-fn strip_owner_generics(owner_id: &str) -> String {
+pub(crate) fn strip_owner_generics(owner_id: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     for seg in owner_id.split("::") {
         let base = seg.split('<').next().unwrap_or(seg).trim();
@@ -2281,7 +2377,7 @@ fn _keep_visit_trait<T: Visit<'static>>() {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rattle_ir::ParamSpec;
+    use rattle_ir::{ParamSpec, ProofInfo};
 
     fn sample_item(
         id: &str,
@@ -2323,6 +2419,7 @@ mod tests {
             spec_refs: Vec::new(),
             exempt: None,
             body_hash: "abc".to_owned(),
+            proof: ProofInfo::default(),
         }
     }
 
@@ -2359,6 +2456,7 @@ mod tests {
             spec_refs: Vec::new(),
             exempt: None,
             body_hash: "def".to_owned(),
+            proof: ProofInfo::default(),
         }
     }
 
@@ -2411,7 +2509,18 @@ mod tests {
         let kani = generate_kani_harnesses(&manifest, "my-crate", false).expect("kani");
         assert_eq!(kani.generated, 1);
         assert_eq!(kani.skipped, 3); // slice_sum has &str, needs_self, custom_arg
+        assert_eq!(kani.harnesses.len(), 4);
+        assert_eq!(
+            kani.harnesses[0].harness_name.as_deref(),
+            Some("verify_src_lib_adc_to_mv")
+        );
+        assert!(kani.harnesses[0].skip_reason.is_none());
+        assert!(kani.harnesses[1].skip_reason.is_some());
         assert!(kani.code.contains("#[kani::proof]"));
+        assert!(
+            kani.code
+                .contains("kani::cover!(true, \"rattle_post_reachable\");")
+        );
         assert!(kani.code.contains("kani::assume(raw <= 4095)"));
         assert!(
             kani.code
@@ -2477,6 +2586,17 @@ mod tests {
         let kani = generate_kani_harnesses(&manifest, "bank", false).expect("kani");
         assert_eq!(kani.generated, 2);
         assert_eq!(kani.skipped, 1);
+        assert_eq!(kani.harnesses.len(), 3);
+        let withdraw_h = kani
+            .harnesses
+            .iter()
+            .find(|h| h.item_id == "src::lib::Account::withdraw")
+            .expect("withdraw harness");
+        assert!(withdraw_h.invariant_checked);
+        assert_eq!(
+            withdraw_h.ctor_item_id.as_deref(),
+            Some("src::lib::Account::new")
+        );
         assert!(
             kani.code
                 .contains("let ctor_credit_limit: u64 = kani::any();")
@@ -2585,6 +2705,7 @@ mod tests {
         let opts = CodegenOptions {
             arbitrary: true,
             type_bindings: bindings,
+            unwind: Some(4),
         };
 
         let pt = generate_proptest_suite_with_options(&manifest, "my_crate", false, &opts)
@@ -2600,6 +2721,11 @@ mod tests {
             .expect("kani with opts");
         assert_eq!(kani.generated, 2);
         assert_eq!(kani.skipped, 0);
+        assert!(kani.code.contains("#[kani::unwind(4)]"));
+        assert!(
+            kani.code
+                .contains("kani::cover!(true, \"rattle_post_reachable\");")
+        );
         assert!(kani.code.contains("let cfg: MyConfig = kani::any();"));
         assert!(kani.code.contains("my_crate::identity::<u32>(val)"));
 
@@ -2943,6 +3069,7 @@ mod tests {
         let opts = CodegenOptions {
             arbitrary: false,
             type_bindings: bindings,
+            unwind: None,
         };
 
         let pt = generate_proptest_suite_with_options(&manifest, "ring_crate", false, &opts)
