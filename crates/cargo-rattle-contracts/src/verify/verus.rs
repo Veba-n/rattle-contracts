@@ -76,6 +76,7 @@ impl VerifierBackend for VerusBackend {
             return (ProofStatus::Skipped, harness.skip_reason.clone());
         };
         let mut cmd = build_verus_command(opts.resolved_verifier_bin());
+        cmd.arg("--crate-type=lib");
         cmd.arg(
             std::fs::canonicalize(&opts.harness_path).unwrap_or_else(|_| opts.harness_path.clone()),
         );
@@ -164,6 +165,7 @@ impl VerifierBackend for VerusBackend {
         }
 
         let mut cmd = build_verus_command(opts.resolved_verifier_bin());
+        cmd.arg("--crate-type=lib");
         cmd.arg(
             std::fs::canonicalize(&opts.harness_path).unwrap_or_else(|_| opts.harness_path.clone()),
         );
