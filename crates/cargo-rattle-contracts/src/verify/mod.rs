@@ -181,6 +181,11 @@ pub fn confine_path_to_root(root: &Path, path: &Path) -> Result<PathBuf, String>
         .map_err(|e| format!("failed canonicalizing root `{}`: {e}", root.display()))?;
     let candidate = if path.is_absolute() {
         path.to_path_buf()
+    } else if root.is_relative() && !root.as_os_str().is_empty() && path.starts_with(root) {
+        // Path was already resolved against a relative root (e.g. `examples/bank_account/tests/x.rs`).
+        std::env::current_dir()
+            .map_err(|e| format!("failed reading current directory: {e}"))?
+            .join(path)
     } else {
         canon_root.join(path)
     };
