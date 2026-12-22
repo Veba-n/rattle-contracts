@@ -3,8 +3,10 @@
 #[cfg(feature = "std")]
 extern crate std;
 
-#[cfg(feature = "custom-handler")]
+#[cfg(all(feature = "custom-handler", not(feature = "portable-atomic")))]
 use core::sync::atomic::{AtomicPtr, Ordering};
+#[cfg(all(feature = "custom-handler", feature = "portable-atomic"))]
+use portable_atomic::{AtomicPtr, Ordering};
 
 /// Compile-time constant governing whether macro-emitted checks execute.
 ///
@@ -23,6 +25,7 @@ pub const CHECKS_ENABLED: bool = !cfg!(feature = "runtime-checks-off")
 
 /// Kind of contract clause that failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum ClauseKind {
     Requires,
     Ensures,
@@ -52,6 +55,23 @@ pub struct ContractViolation<'a> {
     pub column: u32,
     pub expression: &'a str,
     pub message: Option<&'a str>,
+}
+
+#[cfg(feature = "defmt")]
+impl defmt::Format for ContractViolation<'_> {
+    fn format(&self, fmt: defmt::Formatter) {
+        defmt::write!(
+            fmt,
+            "ContractViolation {{ kind: {}, function: {}, file: {}, line: {}, column: {}, expression: {}, message: {} }}",
+            self.kind,
+            self.function,
+            self.file,
+            self.line,
+            self.column,
+            self.expression,
+            self.message,
+        );
+    }
 }
 
 /// User-supplied hook signature when `custom-handler` feature is enabled.
@@ -104,6 +124,29 @@ pub fn handle_violation(violation: ContractViolation<'_>) {
     if try_custom_handler(&violation) {
         return;
     }
+    #[cfg(feature = "tracing")]
+    tracing::error!(
+        kind = violation.kind.as_str(),
+        function = violation.function,
+        file = violation.file,
+        line = violation.line,
+        column = violation.column,
+        expression = violation.expression,
+        message = ?violation.message,
+        "rattle contract violation"
+    );
+    #[cfg(feature = "log")]
+    log::error!(
+        "rattle contract violation [{}] in {} ({}:{}): {} ({:?})",
+        violation.kind.as_str(),
+        violation.function,
+        violation.file,
+        violation.line,
+        violation.expression,
+        violation.message
+    );
+    #[cfg(feature = "defmt")]
+    defmt::error!("rattle contract violation: {}", violation);
     if cfg!(feature = "audit-only") {
         return;
     }

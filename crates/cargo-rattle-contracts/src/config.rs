@@ -69,6 +69,8 @@ pub struct PolicyConfig {
     pub deny_tautology: bool,
     pub purity_denied_methods: Vec<String>,
     pub purity_denied_macros: Vec<String>,
+    #[serde(default)]
+    pub external_contract_attrs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,6 +125,7 @@ impl Default for PolicyConfig {
                 "todo".to_owned(),
                 "unimplemented".to_owned(),
             ],
+            external_contract_attrs: Vec::new(),
         }
     }
 }
@@ -179,5 +182,21 @@ mod tests {
         assert!(read_to_string_bounded(&path, 256).is_ok());
         let err = read_to_string_bounded(&path, 100).unwrap_err();
         assert!(err.contains("exceeds maximum allowed size"), "{err}");
+    }
+
+    #[test]
+    fn config_parses_with_and_without_external_contract_attrs() {
+        let legacy: RattleConfig =
+            toml::from_str("[policy]\ndefault_scope = \"pub\"\n").expect("legacy config");
+        assert!(legacy.policy.external_contract_attrs.is_empty());
+
+        let with_ext: RattleConfig = toml::from_str(
+            "[policy]\nexternal_contract_attrs = [\"contracts::requires\", \"kani::ensures\"]\n",
+        )
+        .expect("extended config");
+        assert_eq!(
+            with_ext.policy.external_contract_attrs,
+            vec!["contracts::requires", "kani::ensures"]
+        );
     }
 }

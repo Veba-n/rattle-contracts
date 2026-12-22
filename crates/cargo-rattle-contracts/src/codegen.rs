@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -13,10 +13,36 @@ use crate::config::{MAX_SOURCE_BYTES, read_to_string_bounded};
 const MAX_DEPTH: usize = 64;
 const MAX_TYPE_DEPTH: usize = 16;
 
+#[derive(Debug, Clone, Default)]
+pub struct CodegenOptions {
+    pub arbitrary: bool,
+    pub type_bindings: BTreeMap<String, String>,
+}
+
 pub struct GeneratedSuite {
     pub code: String,
     pub generated: usize,
     pub skipped: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PassMode {
+    Owned,
+    Ref,
+    MutRef,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CtorReturn {
+    Direct,
+    Option,
+    Result,
+}
+
+struct ConstructorCandidate<'a> {
+    item: &'a ContractItem,
+    ret_kind: CtorReturn,
+    priority: u8,
 }
 
 /// Attempts to infer the package crate identifier from `<root>/Cargo.toml`.
@@ -36,17 +62,36 @@ pub fn detect_crate_name(root: &Path) -> String {
 }
 
 /// Generates a `proptest` integration test suite from a `ContractManifest`.
+#[allow(dead_code)]
 pub fn generate_proptest_suite(
     manifest: &ContractManifest,
     crate_name: &str,
     include_private: bool,
 ) -> Result<GeneratedSuite, String> {
+    generate_proptest_suite_with_options(
+        manifest,
+        crate_name,
+        include_private,
+        &CodegenOptions::default(),
+    )
+}
+
+/// Generates a `proptest` integration test suite with configurable fallback and generic bindings.
+pub fn generate_proptest_suite_with_options(
+    manifest: &ContractManifest,
+    crate_name: &str,
+    include_private: bool,
+    opts: &CodegenOptions,
+) -> Result<GeneratedSuite, String> {
     let crate_ident = sanitize_ident(crate_name);
+    let invariant_types = collect_invariant_types(manifest);
+    let constructors = index_constructors(manifest, include_private);
     let mut body = String::new();
     let mut skipped_notes = Vec::new();
     let mut used_names = BTreeSet::new();
     let mut generated = 0usize;
     let mut skipped = 0usize;
+    let mut uses_arbitrary = false;
 
     for item in &manifest.items {
         if !matches!(item.kind, ItemKind::Fn | ItemKind::Method)
@@ -57,14 +102,6 @@ pub fn generate_proptest_suite(
         if !include_private && item.visibility != Visibility::Pub {
             continue;
         }
-        if item.inputs.iter().any(|p| p.is_self) {
-            skipped += 1;
-            skipped_notes.push(format!(
-                "// SKIPPED `{}`: requires `self` receiver",
-                item.id
-            ));
-            continue;
-        }
         if item.requires.is_empty() && item.ensures.is_empty() {
             skipped += 1;
             skipped_notes.push(format!(
@@ -73,19 +110,209 @@ pub fn generate_proptest_suite(
             ));
             continue;
         }
+        if let Some(missing) = missing_generic_bindings(&item.generics, &opts.type_bindings) {
+            skipped += 1;
+            skipped_notes.push(format!(
+                "// SKIPPED `{}`: generic parameter(s) [{}] require --type-binding T=<Type>",
+                item.id,
+                missing.join(", ")
+            ));
+            continue;
+        }
+
+        let self_param = item.inputs.iter().find(|p| p.is_self);
+        if let Some(sp) = self_param {
+            let Some((owner_id, method_name)) = item.id.rsplit_once("::") else {
+                skipped += 1;
+                skipped_notes.push(format!(
+                    "// SKIPPED `{}`: no compatible constructor (new/with_capacity/default) discovered",
+                    item.id
+                ));
+                continue;
+            };
+
+            let mut ctor_plan = None;
+            if let Some(candidates) = constructors.get(&normalize_owner_key(owner_id)) {
+                for cand in candidates {
+                    if let Some(plan) = build_proptest_ctor_plan(
+                        cand,
+                        &crate_ident,
+                        &opts.type_bindings,
+                        opts,
+                        &mut uses_arbitrary,
+                    ) {
+                        ctor_plan = Some(plan);
+                        break;
+                    }
+                }
+            }
+
+            let Some(ctor_plan) = ctor_plan else {
+                skipped += 1;
+                skipped_notes.push(format!(
+                    "// SKIPPED `{}`: no compatible constructor (new/with_capacity/default) discovered",
+                    item.id
+                ));
+                continue;
+            };
+
+            let mut strategies = ctor_plan.strategies;
+            let mut mut_bindings = ctor_plan.mut_bindings;
+            let mut call_args = Vec::new();
+            let mut unsupported_ty: Option<String> = None;
+
+            for p in item.inputs.iter().filter(|p| !p.is_self) {
+                let bound_ty = substitute_type_params(&p.ty, &opts.type_bindings);
+                match map_proptest_strategy(&bound_ty, 0, &crate_ident, opts, &mut uses_arbitrary) {
+                    Some((strat, mode)) => {
+                        let arg_name = sanitize_ident(&p.name);
+                        strategies.push(format!("{arg_name} in {strat}"));
+                        match mode {
+                            PassMode::Owned => call_args.push(arg_name),
+                            PassMode::Ref => call_args.push(format!("&{arg_name}")),
+                            PassMode::MutRef => {
+                                mut_bindings.push(arg_name.clone());
+                                call_args.push(format!("&mut {arg_name}"));
+                            }
+                        }
+                    }
+                    None => {
+                        unsupported_ty = Some(format!("{}: {}", p.name, p.ty));
+                        break;
+                    }
+                }
+            }
+            if let Some(reason) = unsupported_ty {
+                skipped += 1;
+                skipped_notes.push(format!(
+                    "// SKIPPED `{}`: unsupported parameter type ({reason})",
+                    item.id
+                ));
+                continue;
+            }
+
+            let mut old_bindings = Vec::new();
+            let mut seen_old = Vec::new();
+            let mut lowered_reqs = Vec::new();
+            let mut lowered_enss = Vec::new();
+            let mut lower_err = None;
+
+            for req in &item.requires {
+                match lower_contract_expr(req, false, false, true, &mut old_bindings, &mut seen_old)
+                {
+                    Ok(s) => lowered_reqs.push(s),
+                    Err(e) => {
+                        lower_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            if lower_err.is_none() {
+                for ens in &item.ensures {
+                    match lower_contract_expr(
+                        ens,
+                        true,
+                        false,
+                        true,
+                        &mut old_bindings,
+                        &mut seen_old,
+                    ) {
+                        Ok(s) => lowered_enss.push(s),
+                        Err(e) => {
+                            lower_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(reason) = lower_err {
+                skipped += 1;
+                skipped_notes.push(format!(
+                    "// SKIPPED `{}`: failed lowering expression ({reason})",
+                    item.id
+                ));
+                continue;
+            }
+
+            let method_turbofish = build_method_turbofish(item, &opts.type_bindings);
+            let test_name = unique_name(
+                &format!("prop_{}", sanitize_ident(&item.id)),
+                &mut used_names,
+            );
+            let has_inv = invariant_types.contains(&strip_owner_generics(owner_id));
+
+            generated += 1;
+            let _ = writeln!(body, "    #[test]");
+            let _ = writeln!(body, "    fn {test_name}({}) {{", strategies.join(", "));
+            for arg in &mut_bindings {
+                let _ = writeln!(body, "        let mut {arg} = {arg};");
+            }
+            for req in &ctor_plan.requires {
+                let _ = writeln!(body, "        proptest::prop_assume!({req});");
+            }
+            let ctor_call = format!(
+                "{}({})",
+                ctor_plan.call_path,
+                ctor_plan.call_args.join(", ")
+            );
+            match ctor_plan.ret_kind {
+                CtorReturn::Direct => {
+                    let _ = writeln!(body, "        let mut __self = {ctor_call};");
+                }
+                CtorReturn::Option => {
+                    let _ = writeln!(body, "        let mut __self = match {ctor_call} {{");
+                    let _ = writeln!(body, "            Some(v) => v,");
+                    let _ = writeln!(body, "            None => return Ok(()),");
+                    let _ = writeln!(body, "        }};");
+                }
+                CtorReturn::Result => {
+                    let _ = writeln!(body, "        let mut __self = match {ctor_call} {{");
+                    let _ = writeln!(body, "            Ok(v) => v,");
+                    let _ = writeln!(body, "            Err(_) => return Ok(()),");
+                    let _ = writeln!(body, "        }};");
+                }
+            }
+            for req in &lowered_reqs {
+                let _ = writeln!(body, "        proptest::prop_assume!({req});");
+            }
+            for (ident, expr) in &old_bindings {
+                let _ = writeln!(body, "        let {ident} = ({expr}).clone();");
+            }
+            let _ = writeln!(
+                body,
+                "        let ret = __self.{method_name}{method_turbofish}({});",
+                call_args.join(", ")
+            );
+            for ens in &lowered_enss {
+                let _ = writeln!(body, "        proptest::prop_assert!({ens});");
+            }
+            if has_inv && sp.is_ref {
+                let _ = writeln!(
+                    body,
+                    "        proptest::prop_assert!(::rattle_contracts::Invariant::check_invariant(&__self));"
+                );
+            }
+            let _ = writeln!(body, "    }}\n");
+            continue;
+        }
 
         let mut strategies = Vec::new();
+        let mut mut_bindings = Vec::new();
         let mut call_args = Vec::new();
         let mut unsupported_ty: Option<String> = None;
         for p in &item.inputs {
-            match map_proptest_strategy(&p.ty, 0) {
-                Some((strat, pass_by_ref)) => {
+            let bound_ty = substitute_type_params(&p.ty, &opts.type_bindings);
+            match map_proptest_strategy(&bound_ty, 0, &crate_ident, opts, &mut uses_arbitrary) {
+                Some((strat, mode)) => {
                     let arg_name = sanitize_ident(&p.name);
                     strategies.push(format!("{arg_name} in {strat}"));
-                    if pass_by_ref {
-                        call_args.push(format!("&{arg_name}"));
-                    } else {
-                        call_args.push(arg_name);
+                    match mode {
+                        PassMode::Owned => call_args.push(arg_name),
+                        PassMode::Ref => call_args.push(format!("&{arg_name}")),
+                        PassMode::MutRef => {
+                            mut_bindings.push(arg_name.clone());
+                            call_args.push(format!("&mut {arg_name}"));
+                        }
                     }
                 }
                 None => {
@@ -103,7 +330,7 @@ pub fn generate_proptest_suite(
             continue;
         }
 
-        let call_path = build_call_path(&crate_ident, item);
+        let call_path = build_call_path(&crate_ident, item, &opts.type_bindings);
         let test_name = unique_name(
             &format!("prop_{}", sanitize_ident(&item.id)),
             &mut used_names,
@@ -116,7 +343,7 @@ pub fn generate_proptest_suite(
         let mut lower_err = None;
 
         for req in &item.requires {
-            match lower_contract_expr(req, false, false, &mut old_bindings, &mut seen_old) {
+            match lower_contract_expr(req, false, false, false, &mut old_bindings, &mut seen_old) {
                 Ok(s) => lowered_reqs.push(s),
                 Err(e) => {
                     lower_err = Some(e);
@@ -126,7 +353,8 @@ pub fn generate_proptest_suite(
         }
         if lower_err.is_none() {
             for ens in &item.ensures {
-                match lower_contract_expr(ens, true, false, &mut old_bindings, &mut seen_old) {
+                match lower_contract_expr(ens, true, false, false, &mut old_bindings, &mut seen_old)
+                {
                     Ok(s) => lowered_enss.push(s),
                     Err(e) => {
                         lower_err = Some(e);
@@ -147,6 +375,9 @@ pub fn generate_proptest_suite(
         generated += 1;
         let _ = writeln!(body, "    #[test]");
         let _ = writeln!(body, "    fn {test_name}({}) {{", strategies.join(", "));
+        for arg in &mut_bindings {
+            let _ = writeln!(body, "        let mut {arg} = {arg};");
+        }
         for req in &lowered_reqs {
             let _ = writeln!(body, "        proptest::prop_assume!({req});");
         }
@@ -174,6 +405,12 @@ pub fn generate_proptest_suite(
         out,
         "// Add `proptest = \"1\"` under `[dev-dependencies]` to run this suite."
     );
+    if uses_arbitrary {
+        let _ = writeln!(
+            out,
+            "// `--arbitrary` active: add `arbitrary = {{ version = \"1\", features = [\"derive\"] }}` under `[dev-dependencies]`."
+        );
+    }
     let _ = writeln!(out, "// Generated: {generated}, Skipped: {skipped}");
     for note in &skipped_notes {
         let _ = writeln!(out, "{note}");
@@ -182,6 +419,24 @@ pub fn generate_proptest_suite(
     if generated > 0 {
         let _ = writeln!(out, "use proptest::prelude::*;");
         let _ = writeln!(out);
+        if uses_arbitrary {
+            let _ = writeln!(
+                out,
+                "fn any_arbitrary<T: for<'a> arbitrary::Arbitrary<'a> + core::fmt::Debug>() -> impl proptest::strategy::Strategy<Value = T> {{"
+            );
+            let _ = writeln!(
+                out,
+                "    proptest::collection::vec(proptest::arbitrary::any::<u8>(), 0..256).prop_filter_map(\"arbitrary::Arbitrary failed\", |bytes| {{"
+            );
+            let _ = writeln!(
+                out,
+                "        let mut u = arbitrary::Unstructured::new(&bytes);"
+            );
+            let _ = writeln!(out, "        T::arbitrary(&mut u).ok()");
+            let _ = writeln!(out, "    }})");
+            let _ = writeln!(out, "}}");
+            let _ = writeln!(out);
+        }
         let _ = writeln!(out, "proptest! {{");
         out.push_str(&body);
         let _ = writeln!(out, "}}");
@@ -198,12 +453,30 @@ pub fn generate_proptest_suite(
 }
 
 /// Generates `#[cfg(kani)]` proof harnesses (plus `#[kani::requires]` / `#[kani::ensures]` lowering comments).
+#[allow(dead_code)]
 pub fn generate_kani_harnesses(
     manifest: &ContractManifest,
     crate_name: &str,
     include_private: bool,
 ) -> Result<GeneratedSuite, String> {
+    generate_kani_harnesses_with_options(
+        manifest,
+        crate_name,
+        include_private,
+        &CodegenOptions::default(),
+    )
+}
+
+/// Generates `#[cfg(kani)]` proof harnesses with configurable arbitrary fallback and generic bindings.
+pub fn generate_kani_harnesses_with_options(
+    manifest: &ContractManifest,
+    crate_name: &str,
+    include_private: bool,
+    opts: &CodegenOptions,
+) -> Result<GeneratedSuite, String> {
     let crate_ident = sanitize_ident(crate_name);
+    let invariant_types = collect_invariant_types(manifest);
+    let constructors = index_constructors(manifest, include_private);
     let mut body = String::new();
     let mut skipped_notes = Vec::new();
     let mut used_names = BTreeSet::new();
@@ -219,14 +492,6 @@ pub fn generate_kani_harnesses(
         if !include_private && item.visibility != Visibility::Pub {
             continue;
         }
-        if item.inputs.iter().any(|p| p.is_self) {
-            skipped += 1;
-            skipped_notes.push(format!(
-                "// SKIPPED `{}`: requires `self` receiver",
-                item.id
-            ));
-            continue;
-        }
         if item.requires.is_empty() && item.ensures.is_empty() {
             skipped += 1;
             skipped_notes.push(format!(
@@ -235,12 +500,205 @@ pub fn generate_kani_harnesses(
             ));
             continue;
         }
+        if let Some(missing) = missing_generic_bindings(&item.generics, &opts.type_bindings) {
+            skipped += 1;
+            skipped_notes.push(format!(
+                "// SKIPPED `{}`: generic parameter(s) [{}] require --type-binding T=<Type>",
+                item.id,
+                missing.join(", ")
+            ));
+            continue;
+        }
+
+        let self_param = item.inputs.iter().find(|p| p.is_self);
+        if let Some(sp) = self_param {
+            let Some((owner_id, method_name)) = item.id.rsplit_once("::") else {
+                skipped += 1;
+                skipped_notes.push(format!(
+                    "// SKIPPED `{}`: no compatible constructor (new/with_capacity/default) discovered",
+                    item.id
+                ));
+                continue;
+            };
+
+            let mut ctor_plan = None;
+            if let Some(candidates) = constructors.get(&normalize_owner_key(owner_id)) {
+                for cand in candidates {
+                    if let Some(plan) =
+                        build_kani_ctor_plan(cand, &crate_ident, &opts.type_bindings, opts)
+                    {
+                        ctor_plan = Some(plan);
+                        break;
+                    }
+                }
+            }
+
+            let Some(ctor_plan) = ctor_plan else {
+                skipped += 1;
+                skipped_notes.push(format!(
+                    "// SKIPPED `{}`: no compatible constructor (new/with_capacity/default) discovered",
+                    item.id
+                ));
+                continue;
+            };
+
+            let mut decls = Vec::new();
+            let mut call_args = Vec::new();
+            let mut unsupported_ty: Option<String> = None;
+            for p in item.inputs.iter().filter(|p| !p.is_self) {
+                let bound_ty = substitute_type_params(&p.ty, &opts.type_bindings);
+                match map_kani_param(&p.name, &bound_ty, 0, &crate_ident, opts) {
+                    Some((param_decls, call_arg)) => {
+                        decls.extend(param_decls);
+                        call_args.push(call_arg);
+                    }
+                    None => {
+                        unsupported_ty = Some(format!("{}: {}", p.name, p.ty));
+                        break;
+                    }
+                }
+            }
+            if let Some(reason) = unsupported_ty {
+                skipped += 1;
+                skipped_notes.push(format!(
+                    "// SKIPPED `{}`: unsupported Kani symbolic type ({reason})",
+                    item.id
+                ));
+                continue;
+            }
+
+            let mut old_bindings = Vec::new();
+            let mut seen_old = Vec::new();
+            let mut kani_reqs = Vec::new();
+            let mut kani_enss = Vec::new();
+            let mut contract_attr_enss = Vec::new();
+            let mut lower_err = None;
+
+            for req in &item.requires {
+                match lower_contract_expr(req, false, false, true, &mut old_bindings, &mut seen_old)
+                {
+                    Ok(s) => kani_reqs.push(s),
+                    Err(e) => {
+                        lower_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            if lower_err.is_none() {
+                for ens in &item.ensures {
+                    match lower_contract_expr(
+                        ens,
+                        true,
+                        false,
+                        true,
+                        &mut old_bindings,
+                        &mut seen_old,
+                    ) {
+                        Ok(s) => kani_enss.push(s),
+                        Err(e) => {
+                            lower_err = Some(e);
+                            break;
+                        }
+                    }
+                    let mut attr_old = Vec::new();
+                    let mut attr_seen = Vec::new();
+                    if let Ok(s) =
+                        lower_contract_expr(ens, true, true, true, &mut attr_old, &mut attr_seen)
+                    {
+                        contract_attr_enss.push(s);
+                    }
+                }
+            }
+            if let Some(reason) = lower_err {
+                skipped += 1;
+                skipped_notes.push(format!(
+                    "// SKIPPED `{}`: failed lowering expression ({reason})",
+                    item.id
+                ));
+                continue;
+            }
+
+            let method_turbofish = build_method_turbofish(item, &opts.type_bindings);
+            let harness_name = unique_name(
+                &format!("verify_{}", sanitize_ident(&item.id)),
+                &mut used_names,
+            );
+            let has_inv = invariant_types.contains(&strip_owner_generics(owner_id));
+
+            generated += 1;
+            let _ = writeln!(body, "    // Kani contract equivalent for `{}`:", item.id);
+            for req in &kani_reqs {
+                let _ = writeln!(body, "    // #[kani::requires({req})]");
+            }
+            for ens in &contract_attr_enss {
+                let _ = writeln!(body, "    // #[kani::ensures(|result| {ens})]");
+            }
+            let _ = writeln!(body, "    #[kani::proof]");
+            let _ = writeln!(body, "    fn {harness_name}() {{");
+            for decl in &ctor_plan.decls {
+                let _ = writeln!(body, "        {decl}");
+            }
+            for req in &ctor_plan.requires {
+                let _ = writeln!(body, "        kani::assume({req});");
+            }
+            let ctor_call = format!(
+                "{}({})",
+                ctor_plan.call_path,
+                ctor_plan.call_args.join(", ")
+            );
+            match ctor_plan.ret_kind {
+                CtorReturn::Direct => {
+                    let _ = writeln!(body, "        let mut __self = {ctor_call};");
+                }
+                CtorReturn::Option => {
+                    let _ = writeln!(body, "        let mut __self = match {ctor_call} {{");
+                    let _ = writeln!(body, "            Some(v) => v,");
+                    let _ = writeln!(body, "            None => return,");
+                    let _ = writeln!(body, "        }};");
+                }
+                CtorReturn::Result => {
+                    let _ = writeln!(body, "        let mut __self = match {ctor_call} {{");
+                    let _ = writeln!(body, "            Ok(v) => v,");
+                    let _ = writeln!(body, "            Err(_) => return,");
+                    let _ = writeln!(body, "        }};");
+                }
+            }
+            for decl in &decls {
+                let _ = writeln!(body, "        {decl}");
+            }
+            for req in &kani_reqs {
+                let _ = writeln!(body, "        kani::assume({req});");
+            }
+            for (ident, expr) in &old_bindings {
+                let _ = writeln!(body, "        let {ident} = ({expr}).clone();");
+            }
+            let _ = writeln!(
+                body,
+                "        let ret = __self.{method_name}{method_turbofish}({});",
+                call_args.join(", ")
+            );
+            for ens in &kani_enss {
+                let _ = writeln!(
+                    body,
+                    "        kani::assert({ens}, \"rattle ensures failed\");"
+                );
+            }
+            if has_inv && sp.is_ref {
+                let _ = writeln!(
+                    body,
+                    "        kani::assert(::rattle_contracts::Invariant::check_invariant(&__self), \"rattle invariant failed\");"
+                );
+            }
+            let _ = writeln!(body, "    }}\n");
+            continue;
+        }
 
         let mut decls = Vec::new();
         let mut call_args = Vec::new();
         let mut unsupported_ty: Option<String> = None;
         for p in &item.inputs {
-            match map_kani_param(&p.name, &p.ty) {
+            let bound_ty = substitute_type_params(&p.ty, &opts.type_bindings);
+            match map_kani_param(&p.name, &bound_ty, 0, &crate_ident, opts) {
                 Some((param_decls, call_arg)) => {
                     decls.extend(param_decls);
                     call_args.push(call_arg);
@@ -260,7 +718,7 @@ pub fn generate_kani_harnesses(
             continue;
         }
 
-        let call_path = build_call_path(&crate_ident, item);
+        let call_path = build_call_path(&crate_ident, item, &opts.type_bindings);
         let harness_name = unique_name(
             &format!("verify_{}", sanitize_ident(&item.id)),
             &mut used_names,
@@ -274,7 +732,7 @@ pub fn generate_kani_harnesses(
         let mut lower_err = None;
 
         for req in &item.requires {
-            match lower_contract_expr(req, false, false, &mut old_bindings, &mut seen_old) {
+            match lower_contract_expr(req, false, false, false, &mut old_bindings, &mut seen_old) {
                 Ok(s) => kani_reqs.push(s),
                 Err(e) => {
                     lower_err = Some(e);
@@ -284,7 +742,8 @@ pub fn generate_kani_harnesses(
         }
         if lower_err.is_none() {
             for ens in &item.ensures {
-                match lower_contract_expr(ens, true, false, &mut old_bindings, &mut seen_old) {
+                match lower_contract_expr(ens, true, false, false, &mut old_bindings, &mut seen_old)
+                {
                     Ok(s) => kani_enss.push(s),
                     Err(e) => {
                         lower_err = Some(e);
@@ -293,7 +752,9 @@ pub fn generate_kani_harnesses(
                 }
                 let mut attr_old = Vec::new();
                 let mut attr_seen = Vec::new();
-                if let Ok(s) = lower_contract_expr(ens, true, true, &mut attr_old, &mut attr_seen) {
+                if let Ok(s) =
+                    lower_contract_expr(ens, true, true, false, &mut attr_old, &mut attr_seen)
+                {
                     contract_attr_enss.push(s);
                 }
             }
@@ -372,7 +833,324 @@ pub fn generate_kani_harnesses(
     })
 }
 
-fn build_call_path(crate_ident: &str, item: &ContractItem) -> String {
+struct ProptestCtorPlan {
+    call_path: String,
+    ret_kind: CtorReturn,
+    strategies: Vec<String>,
+    mut_bindings: Vec<String>,
+    call_args: Vec<String>,
+    requires: Vec<String>,
+}
+
+struct KaniCtorPlan {
+    call_path: String,
+    ret_kind: CtorReturn,
+    decls: Vec<String>,
+    call_args: Vec<String>,
+    requires: Vec<String>,
+}
+
+fn build_proptest_ctor_plan(
+    cand: &ConstructorCandidate<'_>,
+    crate_ident: &str,
+    bindings: &BTreeMap<String, String>,
+    opts: &CodegenOptions,
+    uses_arbitrary: &mut bool,
+) -> Option<ProptestCtorPlan> {
+    if missing_generic_bindings(&cand.item.generics, bindings).is_some() {
+        return None;
+    }
+
+    let mut strategies = Vec::new();
+    let mut mut_bindings = Vec::new();
+    let mut call_args = Vec::new();
+    let mut rename_map = BTreeMap::new();
+
+    for p in &cand.item.inputs {
+        let bound_ty = substitute_type_params(&p.ty, bindings);
+        let (strat, mode) = map_proptest_strategy(&bound_ty, 0, crate_ident, opts, uses_arbitrary)?;
+        let raw_ident = sanitize_ident(&p.name);
+        let ctor_ident = sanitize_ident(&format!("ctor_{raw_ident}"));
+        rename_map.insert(raw_ident, ctor_ident.clone());
+        strategies.push(format!("{ctor_ident} in {strat}"));
+        match mode {
+            PassMode::Owned => call_args.push(ctor_ident),
+            PassMode::Ref => call_args.push(format!("&{ctor_ident}")),
+            PassMode::MutRef => {
+                mut_bindings.push(ctor_ident.clone());
+                call_args.push(format!("&mut {ctor_ident}"));
+            }
+        }
+    }
+
+    let mut requires = Vec::new();
+    let mut old_bindings = Vec::new();
+    let mut seen_old = Vec::new();
+    for req in &cand.item.requires {
+        let lowered = lower_contract_expr_with_renames(
+            req,
+            false,
+            false,
+            false,
+            &rename_map,
+            &mut old_bindings,
+            &mut seen_old,
+        )
+        .ok()?;
+        requires.push(lowered);
+    }
+
+    Some(ProptestCtorPlan {
+        call_path: build_call_path(crate_ident, cand.item, bindings),
+        ret_kind: cand.ret_kind,
+        strategies,
+        mut_bindings,
+        call_args,
+        requires,
+    })
+}
+
+fn build_kani_ctor_plan(
+    cand: &ConstructorCandidate<'_>,
+    crate_ident: &str,
+    bindings: &BTreeMap<String, String>,
+    opts: &CodegenOptions,
+) -> Option<KaniCtorPlan> {
+    if missing_generic_bindings(&cand.item.generics, bindings).is_some() {
+        return None;
+    }
+
+    let mut decls = Vec::new();
+    let mut call_args = Vec::new();
+    let mut rename_map = BTreeMap::new();
+
+    for p in &cand.item.inputs {
+        let bound_ty = substitute_type_params(&p.ty, bindings);
+        let raw_ident = sanitize_ident(&p.name);
+        let ctor_ident = sanitize_ident(&format!("ctor_{raw_ident}"));
+        rename_map.insert(raw_ident, ctor_ident.clone());
+        let (param_decls, call_arg) = map_kani_param(&ctor_ident, &bound_ty, 0, crate_ident, opts)?;
+        decls.extend(param_decls);
+        call_args.push(call_arg);
+    }
+
+    let mut requires = Vec::new();
+    let mut old_bindings = Vec::new();
+    let mut seen_old = Vec::new();
+    for req in &cand.item.requires {
+        let lowered = lower_contract_expr_with_renames(
+            req,
+            false,
+            false,
+            false,
+            &rename_map,
+            &mut old_bindings,
+            &mut seen_old,
+        )
+        .ok()?;
+        requires.push(lowered);
+    }
+
+    Some(KaniCtorPlan {
+        call_path: build_call_path(crate_ident, cand.item, bindings),
+        ret_kind: cand.ret_kind,
+        decls,
+        call_args,
+        requires,
+    })
+}
+
+fn collect_invariant_types(manifest: &ContractManifest) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for item in &manifest.items {
+        if matches!(item.kind, ItemKind::Struct | ItemKind::Enum) && !item.invariants.is_empty() {
+            out.insert(strip_owner_generics(&item.id));
+        }
+    }
+    out
+}
+
+fn index_constructors<'a>(
+    manifest: &'a ContractManifest,
+    include_private: bool,
+) -> BTreeMap<String, Vec<ConstructorCandidate<'a>>> {
+    let mut map: BTreeMap<String, Vec<ConstructorCandidate<'a>>> = BTreeMap::new();
+    for item in &manifest.items {
+        if !matches!(item.kind, ItemKind::Method | ItemKind::Fn) {
+            continue;
+        }
+        if !include_private && item.visibility != Visibility::Pub {
+            continue;
+        }
+        if item.inputs.iter().any(|p| p.is_self) {
+            continue;
+        }
+        let Some((owner_id, method_name)) = item.id.rsplit_once("::") else {
+            continue;
+        };
+        let priority = match method_name {
+            "new" => 0,
+            "with_capacity" => 1,
+            "default" => 2,
+            _ => continue,
+        };
+        let owner_short = owner_id
+            .rsplit("::")
+            .next()
+            .unwrap_or(owner_id)
+            .split('<')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let Some(ret_kind) = classify_ctor_return(&item.output_ty, owner_short) else {
+            continue;
+        };
+        map.entry(normalize_owner_key(owner_id))
+            .or_default()
+            .push(ConstructorCandidate {
+                item,
+                ret_kind,
+                priority,
+            });
+    }
+    for list in map.values_mut() {
+        list.sort_by(|a, b| a.priority.cmp(&b.priority).then(a.item.id.cmp(&b.item.id)));
+    }
+    map
+}
+
+fn normalize_owner_key(owner_id: &str) -> String {
+    owner_id.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn strip_owner_generics(owner_id: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for seg in owner_id.split("::") {
+        let base = seg.split('<').next().unwrap_or(seg).trim();
+        if !base.is_empty() {
+            parts.push(base.to_owned());
+        }
+    }
+    parts.join("::")
+}
+
+fn classify_ctor_return(output_ty: &str, owner_short: &str) -> Option<CtorReturn> {
+    let parsed: syn::Type = syn::parse_str(output_ty).ok()?;
+    classify_ctor_return_type(&parsed, owner_short)
+}
+
+fn classify_ctor_return_type(ty: &syn::Type, owner_short: &str) -> Option<CtorReturn> {
+    match ty {
+        syn::Type::Paren(p) => classify_ctor_return_type(&p.elem, owner_short),
+        syn::Type::Path(tp) if tp.qself.is_none() => {
+            let seg = tp.path.segments.last()?;
+            let ident = seg.ident.to_string();
+            if is_self_or_owner(&ident, owner_short) {
+                return Some(CtorReturn::Direct);
+            }
+            if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
+                let type_args: Vec<&syn::Type> = ab
+                    .args
+                    .iter()
+                    .filter_map(|arg| match arg {
+                        syn::GenericArgument::Type(t) => Some(t),
+                        _ => None,
+                    })
+                    .collect();
+                if ident == "Option" && type_args.len() == 1 {
+                    if is_self_or_owner_type(type_args[0], owner_short) {
+                        return Some(CtorReturn::Option);
+                    }
+                } else if ident == "Result"
+                    && type_args.len() == 2
+                    && is_self_or_owner_type(type_args[0], owner_short)
+                {
+                    return Some(CtorReturn::Result);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn is_self_or_owner(ident: &str, owner_short: &str) -> bool {
+    ident == "Self" || (!owner_short.is_empty() && ident == owner_short)
+}
+
+fn is_self_or_owner_type(ty: &syn::Type, owner_short: &str) -> bool {
+    match ty {
+        syn::Type::Paren(p) => is_self_or_owner_type(&p.elem, owner_short),
+        syn::Type::Path(tp) if tp.qself.is_none() => tp
+            .path
+            .segments
+            .last()
+            .is_some_and(|seg| is_self_or_owner(&seg.ident.to_string(), owner_short)),
+        _ => false,
+    }
+}
+
+fn missing_generic_bindings<'a>(
+    generics: &'a [String],
+    bindings: &BTreeMap<String, String>,
+) -> Option<Vec<&'a str>> {
+    if generics.is_empty() {
+        return None;
+    }
+    let missing: Vec<&str> = generics
+        .iter()
+        .filter(|g| !bindings.contains_key(g.as_str()))
+        .map(String::as_str)
+        .collect();
+    if missing.is_empty() {
+        None
+    } else {
+        Some(missing)
+    }
+}
+
+fn substitute_type_params(ty: &str, bindings: &BTreeMap<String, String>) -> String {
+    if bindings.is_empty() {
+        return ty.to_owned();
+    }
+    if let Ok(mut parsed) = syn::parse_str::<syn::Type>(ty) {
+        let mut sub = TypeParamSubstituter { bindings };
+        sub.visit_type_mut(&mut parsed);
+        quote!(#parsed).to_string()
+    } else {
+        ty.to_owned()
+    }
+}
+
+struct TypeParamSubstituter<'a> {
+    bindings: &'a BTreeMap<String, String>,
+}
+
+impl VisitMut for TypeParamSubstituter<'_> {
+    fn visit_type_mut(&mut self, node: &mut syn::Type) {
+        if let syn::Type::Path(tp) = node
+            && tp.qself.is_none()
+            && tp.path.leading_colon.is_none()
+            && tp.path.segments.len() == 1
+            && tp.path.segments[0].arguments.is_empty()
+        {
+            let name = tp.path.segments[0].ident.to_string();
+            if let Some(concrete) = self.bindings.get(&name)
+                && let Ok(rep) = syn::parse_str::<syn::Type>(concrete)
+            {
+                *node = rep;
+                return;
+            }
+        }
+        visit_mut::visit_type_mut(self, node);
+    }
+}
+
+fn build_call_path(
+    crate_ident: &str,
+    item: &ContractItem,
+    bindings: &BTreeMap<String, String>,
+) -> String {
     let mut parts: Vec<&str> = item.id.split("::").collect();
     // Strip leading `src::lib`, `src::main`, `src`, or `examples::<pkg>::src::lib|main`.
     if let Some(pos) = parts.iter().position(|p| *p == "src") {
@@ -382,11 +1160,95 @@ fn build_call_path(crate_ident: &str, item: &ContractItem) -> String {
         }
         parts = parts[drop_end..].to_vec();
     }
-    if parts.is_empty() {
+    let raw_path = if parts.is_empty() {
         crate_ident.to_owned()
     } else {
         format!("{crate_ident}::{}", parts.join("::"))
+    };
+
+    if item.generics.is_empty() {
+        return normalize_turbofish_path(&raw_path, bindings);
     }
+
+    let mut path_str = normalize_turbofish_path(&raw_path, bindings);
+    let sig_generics = fn_generics_from_signature(&item.signature);
+    let extra_generics: Vec<String> = if !sig_generics.is_empty() {
+        sig_generics
+            .into_iter()
+            .filter_map(|g| bindings.get(&g).cloned())
+            .collect()
+    } else if item.kind == ItemKind::Fn {
+        item.generics
+            .iter()
+            .filter_map(|g| bindings.get(g).cloned())
+            .collect()
+    } else if !raw_path.contains('<') {
+        item.generics
+            .iter()
+            .filter_map(|g| bindings.get(g).cloned())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    if !extra_generics.is_empty() && !path_str.ends_with('>') {
+        let _ = write!(path_str, "::<{}>", extra_generics.join(", "));
+    }
+    path_str
+}
+
+fn build_method_turbofish(item: &ContractItem, bindings: &BTreeMap<String, String>) -> String {
+    let sig_generics = fn_generics_from_signature(&item.signature);
+    let bound: Vec<String> = sig_generics
+        .into_iter()
+        .filter_map(|g| bindings.get(&g).cloned())
+        .collect();
+    if bound.is_empty() {
+        String::new()
+    } else {
+        format!("::<{}>", bound.join(", "))
+    }
+}
+
+fn fn_generics_from_signature(signature: &str) -> Vec<String> {
+    let wrapped = format!("{signature} {{}}");
+    let Ok(item_fn) = syn::parse_str::<syn::ItemFn>(&wrapped) else {
+        return Vec::new();
+    };
+    item_fn
+        .sig
+        .generics
+        .type_params()
+        .map(|tp| tp.ident.to_string())
+        .collect()
+}
+
+fn normalize_turbofish_path(raw_path: &str, bindings: &BTreeMap<String, String>) -> String {
+    if !raw_path.contains('<') {
+        return raw_path.to_owned();
+    }
+    let Ok(mut tp) = syn::parse_str::<syn::TypePath>(raw_path) else {
+        return raw_path.to_owned();
+    };
+    let mut sub = TypeParamSubstituter { bindings };
+    for seg in &mut tp.path.segments {
+        sub.visit_path_arguments_mut(&mut seg.arguments);
+    }
+    let mut rendered_segs = Vec::with_capacity(tp.path.segments.len());
+    for seg in &tp.path.segments {
+        let ident = &seg.ident;
+        match &seg.arguments {
+            syn::PathArguments::None => rendered_segs.push(ident.to_string()),
+            syn::PathArguments::AngleBracketed(ab) => {
+                let args: Vec<String> = ab.args.iter().map(|a| quote!(#a).to_string()).collect();
+                rendered_segs.push(format!("{ident}::<{}>", args.join(", ")));
+            }
+            syn::PathArguments::Parenthesized(p) => {
+                rendered_segs.push(format!("{ident}{}", quote!(#p)));
+            }
+        }
+    }
+    rendered_segs.join("::")
 }
 
 fn sanitize_ident(raw: &str) -> String {
@@ -482,77 +1344,472 @@ fn unique_name(base: &str, used: &mut BTreeSet<String>) -> String {
     }
 }
 
-fn map_proptest_strategy(ty: &str, depth: usize) -> Option<(String, bool)> {
+fn map_proptest_strategy(
+    ty: &str,
+    depth: usize,
+    crate_ident: &str,
+    opts: &CodegenOptions,
+    uses_arbitrary: &mut bool,
+) -> Option<(String, PassMode)> {
     if depth > MAX_TYPE_DEPTH {
         return None;
     }
-    let compact: String = ty.chars().filter(|c| !c.is_whitespace()).collect();
-    if is_scalar_type(&compact) {
-        return Some((format!("proptest::arbitrary::any::<{compact}>()"), false));
-    }
-    match compact.as_str() {
-        "String" => return Some(("\".{0,32}\"".to_owned(), false)),
-        "&str" => return Some(("\".{0,32}\"".to_owned(), true)),
-        _ => {}
-    }
-    if let Some(inner) = compact
-        .strip_prefix("Vec<")
-        .and_then(|s| s.strip_suffix('>'))
-    {
-        let (strat, _) = map_proptest_strategy(inner, depth + 1)?;
-        return Some((format!("proptest::collection::vec({strat}, 0..16)"), false));
-    }
-    if let Some(inner) = compact.strip_prefix("&[").and_then(|s| s.strip_suffix(']')) {
-        let (strat, _) = map_proptest_strategy(inner, depth + 1)?;
-        return Some((format!("proptest::collection::vec({strat}, 0..16)"), true));
-    }
-    if let Some(inner) = compact
-        .strip_prefix("Option<")
-        .and_then(|s| s.strip_suffix('>'))
-    {
-        let (strat, _) = map_proptest_strategy(inner, depth + 1)?;
-        return Some((format!("proptest::option::of({strat})"), false));
-    }
-    None
+    let parsed: syn::Type = syn::parse_str(ty).ok()?;
+    map_proptest_syn_type(&parsed, depth, crate_ident, opts, uses_arbitrary)
 }
 
-fn map_kani_param(name: &str, ty: &str) -> Option<(Vec<String>, String)> {
+fn map_proptest_syn_type(
+    ty: &syn::Type,
+    depth: usize,
+    crate_ident: &str,
+    opts: &CodegenOptions,
+    uses_arbitrary: &mut bool,
+) -> Option<(String, PassMode)> {
+    if depth > MAX_TYPE_DEPTH {
+        return None;
+    }
+    match ty {
+        syn::Type::Paren(p) => {
+            map_proptest_syn_type(&p.elem, depth + 1, crate_ident, opts, uses_arbitrary)
+        }
+        syn::Type::Tuple(t) => {
+            if t.elems.is_empty() {
+                return Some(("proptest::strategy::Just(())".to_owned(), PassMode::Owned));
+            }
+            let mut strats = Vec::with_capacity(t.elems.len());
+            for elem in &t.elems {
+                let (strat, mode) =
+                    map_proptest_syn_type(elem, depth + 1, crate_ident, opts, uses_arbitrary)?;
+                if mode != PassMode::Owned {
+                    return None;
+                }
+                strats.push(strat);
+            }
+            let tuple_strat = if strats.len() == 1 {
+                format!("({},)", strats[0])
+            } else {
+                format!("({})", strats.join(", "))
+            };
+            Some((tuple_strat, PassMode::Owned))
+        }
+        syn::Type::Array(a) => {
+            let len = parse_array_len(&a.len)?;
+            if len > 32 {
+                return None;
+            }
+            let (elem_strat, mode) =
+                map_proptest_syn_type(&a.elem, depth + 1, crate_ident, opts, uses_arbitrary)?;
+            if mode != PassMode::Owned {
+                return None;
+            }
+            if len == 0 {
+                return Some(("proptest::strategy::Just([])".to_owned(), PassMode::Owned));
+            }
+            Some((
+                format!("proptest::array::uniform{len}({elem_strat})"),
+                PassMode::Owned,
+            ))
+        }
+        syn::Type::Reference(r) => {
+            let mode = if r.mutability.is_some() {
+                PassMode::MutRef
+            } else {
+                PassMode::Ref
+            };
+            if is_str_type(&r.elem) {
+                return Some(("\".{0,32}\"".to_owned(), mode));
+            }
+            if let syn::Type::Slice(s) = &*r.elem {
+                let (elem_strat, elem_mode) =
+                    map_proptest_syn_type(&s.elem, depth + 1, crate_ident, opts, uses_arbitrary)?;
+                if elem_mode != PassMode::Owned {
+                    return None;
+                }
+                return Some((
+                    format!("proptest::collection::vec({elem_strat}, 0..16)"),
+                    mode,
+                ));
+            }
+            let (inner_strat, inner_mode) =
+                map_proptest_syn_type(&r.elem, depth + 1, crate_ident, opts, uses_arbitrary)?;
+            if inner_mode != PassMode::Owned {
+                return None;
+            }
+            Some((inner_strat, mode))
+        }
+        syn::Type::Path(tp) if tp.qself.is_none() => {
+            if let Some(seg) = tp.path.segments.last() {
+                let ident_s = seg.ident.to_string();
+                if matches!(seg.arguments, syn::PathArguments::None) {
+                    if tp.path.segments.len() == 1 && is_scalar_type(&ident_s) {
+                        return Some((
+                            format!("proptest::arbitrary::any::<{ident_s}>()"),
+                            PassMode::Owned,
+                        ));
+                    }
+                    if ident_s == "String" {
+                        return Some(("\".{0,32}\"".to_owned(), PassMode::Owned));
+                    }
+                }
+                if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
+                    let args: Vec<&syn::Type> = ab
+                        .args
+                        .iter()
+                        .filter_map(|arg| match arg {
+                            syn::GenericArgument::Type(t) => Some(t),
+                            _ => None,
+                        })
+                        .collect();
+                    match (ident_s.as_str(), args.as_slice()) {
+                        ("Vec", [inner]) => {
+                            let (s, m) = map_proptest_syn_type(
+                                inner,
+                                depth + 1,
+                                crate_ident,
+                                opts,
+                                uses_arbitrary,
+                            )?;
+                            if m == PassMode::Owned {
+                                return Some((
+                                    format!("proptest::collection::vec({s}, 0..16)"),
+                                    PassMode::Owned,
+                                ));
+                            }
+                            return None;
+                        }
+                        ("Option", [inner]) => {
+                            let (s, m) = map_proptest_syn_type(
+                                inner,
+                                depth + 1,
+                                crate_ident,
+                                opts,
+                                uses_arbitrary,
+                            )?;
+                            if m == PassMode::Owned {
+                                return Some((
+                                    format!("proptest::option::of({s})"),
+                                    PassMode::Owned,
+                                ));
+                            }
+                            return None;
+                        }
+                        ("Result", [ok_ty, err_ty]) => {
+                            let (ok_s, ok_m) = map_proptest_syn_type(
+                                ok_ty,
+                                depth + 1,
+                                crate_ident,
+                                opts,
+                                uses_arbitrary,
+                            )?;
+                            let (err_s, err_m) = map_proptest_syn_type(
+                                err_ty,
+                                depth + 1,
+                                crate_ident,
+                                opts,
+                                uses_arbitrary,
+                            )?;
+                            if ok_m == PassMode::Owned && err_m == PassMode::Owned {
+                                return Some((
+                                    format!(
+                                        "proptest::prop_oneof![({ok_s}).prop_map(Ok), ({err_s}).prop_map(Err)]"
+                                    ),
+                                    PassMode::Owned,
+                                ));
+                            }
+                            return None;
+                        }
+                        ("BTreeSet", [inner]) => {
+                            let (s, m) = map_proptest_syn_type(
+                                inner,
+                                depth + 1,
+                                crate_ident,
+                                opts,
+                                uses_arbitrary,
+                            )?;
+                            if m == PassMode::Owned {
+                                return Some((
+                                    format!("proptest::collection::btree_set({s}, 0..16)"),
+                                    PassMode::Owned,
+                                ));
+                            }
+                            return None;
+                        }
+                        ("HashSet", [inner]) => {
+                            let (s, m) = map_proptest_syn_type(
+                                inner,
+                                depth + 1,
+                                crate_ident,
+                                opts,
+                                uses_arbitrary,
+                            )?;
+                            if m == PassMode::Owned {
+                                return Some((
+                                    format!("proptest::collection::hash_set({s}, 0..16)"),
+                                    PassMode::Owned,
+                                ));
+                            }
+                            return None;
+                        }
+                        ("BTreeMap", [k_ty, v_ty]) => {
+                            let (ks, km) = map_proptest_syn_type(
+                                k_ty,
+                                depth + 1,
+                                crate_ident,
+                                opts,
+                                uses_arbitrary,
+                            )?;
+                            let (vs, vm) = map_proptest_syn_type(
+                                v_ty,
+                                depth + 1,
+                                crate_ident,
+                                opts,
+                                uses_arbitrary,
+                            )?;
+                            if km == PassMode::Owned && vm == PassMode::Owned {
+                                return Some((
+                                    format!("proptest::collection::btree_map({ks}, {vs}, 0..16)"),
+                                    PassMode::Owned,
+                                ));
+                            }
+                            return None;
+                        }
+                        ("HashMap", [k_ty, v_ty]) => {
+                            let (ks, km) = map_proptest_syn_type(
+                                k_ty,
+                                depth + 1,
+                                crate_ident,
+                                opts,
+                                uses_arbitrary,
+                            )?;
+                            let (vs, vm) = map_proptest_syn_type(
+                                v_ty,
+                                depth + 1,
+                                crate_ident,
+                                opts,
+                                uses_arbitrary,
+                            )?;
+                            if km == PassMode::Owned && vm == PassMode::Owned {
+                                return Some((
+                                    format!("proptest::collection::hash_map({ks}, {vs}, 0..16)"),
+                                    PassMode::Owned,
+                                ));
+                            }
+                            return None;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if opts.arbitrary && !is_str_type(ty) {
+                let resolved = resolve_crate_type(ty, crate_ident);
+                *uses_arbitrary = true;
+                return Some((format!("any_arbitrary::<{resolved}>()"), PassMode::Owned));
+            }
+            None
+        }
+        _ => {
+            if opts.arbitrary {
+                let resolved = resolve_crate_type(ty, crate_ident);
+                *uses_arbitrary = true;
+                Some((format!("any_arbitrary::<{resolved}>()"), PassMode::Owned))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn map_kani_param(
+    name: &str,
+    ty: &str,
+    depth: usize,
+    crate_ident: &str,
+    opts: &CodegenOptions,
+) -> Option<(Vec<String>, String)> {
+    if depth > MAX_TYPE_DEPTH {
+        return None;
+    }
+    let parsed: syn::Type = syn::parse_str(ty).ok()?;
+    map_kani_syn_type(name, &parsed, depth, crate_ident, opts)
+}
+
+fn map_kani_syn_type(
+    name: &str,
+    ty: &syn::Type,
+    depth: usize,
+    crate_ident: &str,
+    opts: &CodegenOptions,
+) -> Option<(Vec<String>, String)> {
+    if depth > MAX_TYPE_DEPTH {
+        return None;
+    }
     let ident = sanitize_ident(name);
-    let compact: String = ty.chars().filter(|c| !c.is_whitespace()).collect();
-    if is_scalar_type(&compact) {
-        return Some((
-            vec![format!("let {ident}: {compact} = kani::any();")],
-            ident,
-        ));
+    match ty {
+        syn::Type::Paren(p) => map_kani_syn_type(name, &p.elem, depth + 1, crate_ident, opts),
+        syn::Type::Reference(r) => {
+            let is_mut = r.mutability.is_some();
+            if is_str_type(&r.elem) {
+                return None;
+            }
+            if let syn::Type::Slice(s) = &*r.elem
+                && is_kani_value_type(&s.elem, depth + 1, opts)
+            {
+                let elem_str = resolve_crate_type(&s.elem, crate_ident);
+                let buf = format!("__buf_{ident}");
+                let len = format!("__len_{ident}");
+                let decls = if is_mut {
+                    vec![
+                        format!("let mut {buf}: [{elem_str}; 8] = kani::any();"),
+                        format!("let {len}: usize = kani::any();"),
+                        format!("kani::assume({len} <= 8);"),
+                        format!("let {ident}: &mut [{elem_str}] = &mut {buf}[..{len}];"),
+                    ]
+                } else {
+                    vec![
+                        format!("let {buf}: [{elem_str}; 8] = kani::any();"),
+                        format!("let {len}: usize = kani::any();"),
+                        format!("kani::assume({len} <= 8);"),
+                        format!("let {ident}: &[{elem_str}] = &{buf}[..{len}];"),
+                    ]
+                };
+                return Some((decls, ident));
+            }
+
+            if is_kani_value_type(&r.elem, depth + 1, opts) {
+                let inner_str = resolve_crate_type(&r.elem, crate_ident);
+                let val_ident = format!("__val_{ident}");
+                return if is_mut {
+                    Some((
+                        vec![
+                            format!("let mut {val_ident}: {inner_str} = kani::any();"),
+                            format!("let {ident}: &mut {inner_str} = &mut {val_ident};"),
+                        ],
+                        format!("&mut *{ident}"),
+                    ))
+                } else {
+                    Some((
+                        vec![
+                            format!("let {val_ident}: {inner_str} = kani::any();"),
+                            format!("let {ident}: &{inner_str} = &{val_ident};"),
+                        ],
+                        ident,
+                    ))
+                };
+            }
+            None
+        }
+        _ => {
+            if let syn::Type::Tuple(t) = ty
+                && t.elems.is_empty()
+            {
+                return Some((vec![format!("let {ident}: () = ();")], ident));
+            }
+            if is_kani_value_type(ty, depth, opts) {
+                let resolved = resolve_crate_type(ty, crate_ident);
+                return Some((
+                    vec![format!("let {ident}: {resolved} = kani::any();")],
+                    ident,
+                ));
+            }
+            None
+        }
     }
-    if let Some(inner) = compact.strip_prefix("&[").and_then(|s| s.strip_suffix(']'))
-        && is_scalar_type(inner)
+}
+
+fn is_kani_value_type(ty: &syn::Type, depth: usize, opts: &CodegenOptions) -> bool {
+    if depth > MAX_TYPE_DEPTH {
+        return false;
+    }
+    match ty {
+        syn::Type::Paren(p) => is_kani_value_type(&p.elem, depth + 1, opts),
+        syn::Type::Tuple(t) => t
+            .elems
+            .iter()
+            .all(|e| is_kani_value_type(e, depth + 1, opts)),
+        syn::Type::Array(a) => {
+            parse_array_len(&a.len).is_some_and(|n| n <= 32)
+                && is_kani_value_type(&a.elem, depth + 1, opts)
+        }
+        syn::Type::Path(tp) if tp.qself.is_none() => {
+            let Some(seg) = tp.path.segments.last() else {
+                return false;
+            };
+            let ident_s = seg.ident.to_string();
+            if matches!(seg.arguments, syn::PathArguments::None) {
+                if tp.path.segments.len() == 1 && is_scalar_type(&ident_s) {
+                    return true;
+                }
+                if ident_s == "str" {
+                    return false;
+                }
+                return opts.arbitrary;
+            }
+            if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
+                let args: Vec<&syn::Type> = ab
+                    .args
+                    .iter()
+                    .filter_map(|arg| match arg {
+                        syn::GenericArgument::Type(t) => Some(t),
+                        _ => None,
+                    })
+                    .collect();
+                match (ident_s.as_str(), args.as_slice()) {
+                    ("Option", [inner]) => return is_kani_value_type(inner, depth + 1, opts),
+                    ("Result", [ok_ty, err_ty]) => {
+                        return is_kani_value_type(ok_ty, depth + 1, opts)
+                            && is_kani_value_type(err_ty, depth + 1, opts);
+                    }
+                    _ => return opts.arbitrary,
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn parse_array_len(expr: &syn::Expr) -> Option<usize> {
+    if let syn::Expr::Lit(syn::ExprLit {
+        lit: syn::Lit::Int(li),
+        ..
+    }) = expr
     {
-        let buf = format!("__buf_{ident}");
-        let len = format!("__len_{ident}");
-        return Some((
-            vec![
-                format!("let {buf}: [{inner}; 8] = kani::any();"),
-                format!("let {len}: usize = kani::any();"),
-                format!("kani::assume({len} <= 8);"),
-                format!("let {ident}: &[{inner}] = &{buf}[..{len}];"),
-            ],
-            ident,
-        ));
+        li.base10_parse::<usize>().ok()
+    } else {
+        None
     }
-    if let Some((inner, len_str)) = compact
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .and_then(|s| s.split_once(';'))
-        && is_scalar_type(inner)
-        && len_str.parse::<usize>().is_ok_and(|n| n <= 32)
-    {
-        return Some((
-            vec![format!("let {ident}: [{inner}; {len_str}] = kani::any();")],
-            ident,
-        ));
+}
+
+fn is_str_type(ty: &syn::Type) -> bool {
+    matches!(
+        ty,
+        syn::Type::Path(tp) if tp.qself.is_none() && tp.path.is_ident("str")
+    )
+}
+
+fn resolve_crate_type(ty: &syn::Type, crate_ident: &str) -> String {
+    let mut cloned = ty.clone();
+    if crate_ident != "crate" {
+        let mut rewriter = CratePrefixRewriter { crate_ident };
+        rewriter.visit_type_mut(&mut cloned);
     }
-    None
+    quote!(#cloned).to_string()
+}
+
+struct CratePrefixRewriter<'a> {
+    crate_ident: &'a str,
+}
+
+impl VisitMut for CratePrefixRewriter<'_> {
+    fn visit_path_mut(&mut self, node: &mut syn::Path) {
+        if node.leading_colon.is_none()
+            && let Some(first) = node.segments.first_mut()
+            && first.ident == "crate"
+        {
+            first.ident = syn::Ident::new(self.crate_ident, first.ident.span());
+        }
+        visit_mut::visit_path_mut(self, node);
+    }
 }
 
 fn is_scalar_type(compact: &str) -> bool {
@@ -581,6 +1838,28 @@ fn lower_contract_expr(
     raw: &str,
     allow_old: bool,
     rename_ret_to_result: bool,
+    rename_self_to_dunder: bool,
+    old_bindings: &mut Vec<(String, String)>,
+    seen_old: &mut Vec<(String, String)>,
+) -> Result<String, String> {
+    let empty_renames = BTreeMap::new();
+    lower_contract_expr_with_renames(
+        raw,
+        allow_old,
+        rename_ret_to_result,
+        rename_self_to_dunder,
+        &empty_renames,
+        old_bindings,
+        seen_old,
+    )
+}
+
+fn lower_contract_expr_with_renames(
+    raw: &str,
+    allow_old: bool,
+    rename_ret_to_result: bool,
+    rename_self_to_dunder: bool,
+    param_renames: &BTreeMap<String, String>,
     old_bindings: &mut Vec<(String, String)>,
     seen_old: &mut Vec<(String, String)>,
 ) -> Result<String, String> {
@@ -590,6 +1869,16 @@ fn lower_contract_expr(
     let rewritten = rewrite_implication_bounded(ts, 0)?;
     let mut expr: syn::Expr =
         syn::parse2(rewritten).map_err(|e| format!("failed parsing `{raw}`: {e}"))?;
+
+    if rename_self_to_dunder {
+        let mut self_renamer = SelfRenamer;
+        self_renamer.visit_expr_mut(&mut expr);
+    }
+
+    if !param_renames.is_empty() {
+        let mut param_renamer = ParamRenamer { map: param_renames };
+        param_renamer.visit_expr_mut(&mut expr);
+    }
 
     if allow_old {
         let mut old_visitor = OldLowerer {
@@ -687,6 +1976,52 @@ impl VisitMut for OldLowerer<'_> {
     }
 }
 
+struct SelfRenamer;
+
+impl VisitMut for SelfRenamer {
+    fn visit_expr_path_mut(&mut self, node: &mut syn::ExprPath) {
+        if node.qself.is_none() && node.path.is_ident("self") {
+            node.path.segments[0].ident =
+                syn::Ident::new("__self", node.path.segments[0].ident.span());
+        }
+    }
+
+    fn visit_expr_field_mut(&mut self, node: &mut syn::ExprField) {
+        self.visit_expr_mut(&mut node.base);
+    }
+}
+
+struct ParamRenamer<'a> {
+    map: &'a BTreeMap<String, String>,
+}
+
+impl VisitMut for ParamRenamer<'_> {
+    fn visit_expr_path_mut(&mut self, node: &mut syn::ExprPath) {
+        if node.qself.is_none()
+            && node.path.leading_colon.is_none()
+            && node.path.segments.len() == 1
+            && node.path.segments[0].arguments.is_empty()
+        {
+            let name = node.path.segments[0].ident.to_string();
+            if let Some(new_name) = self.map.get(&name) {
+                node.path.segments[0].ident =
+                    syn::Ident::new(new_name, node.path.segments[0].ident.span());
+            }
+        }
+    }
+
+    fn visit_expr_field_mut(&mut self, node: &mut syn::ExprField) {
+        self.visit_expr_mut(&mut node.base);
+    }
+
+    fn visit_expr_method_call_mut(&mut self, node: &mut syn::ExprMethodCall) {
+        self.visit_expr_mut(&mut node.receiver);
+        for arg in &mut node.args {
+            self.visit_expr_mut(arg);
+        }
+    }
+}
+
 struct RetRenamer;
 
 impl VisitMut for RetRenamer {
@@ -711,21 +2046,24 @@ mod tests {
     use super::*;
     use rattle_ir::ParamSpec;
 
-    fn sample_free_fn(
+    fn sample_item(
         id: &str,
+        kind: ItemKind,
         inputs: Vec<(&str, &str)>,
+        output_ty: &str,
         requires: &[&str],
         ensures: &[&str],
     ) -> ContractItem {
         ContractItem {
             id: id.to_owned(),
-            kind: ItemKind::Fn,
+            kind,
             visibility: Visibility::Pub,
             file: "src/lib.rs".to_owned(),
             line: 1,
             signature: format!("pub fn {id}()"),
             status: ContractStatus::Contracted,
             opaque: false,
+            generics: Vec::new(),
             inputs: inputs
                 .into_iter()
                 .map(|(n, t)| ParamSpec {
@@ -736,7 +2074,7 @@ mod tests {
                     is_mut_ref: t.starts_with("&mut"),
                 })
                 .collect(),
-            output_ty: "u16".to_owned(),
+            output_ty: output_ty.to_owned(),
             calls: Vec::new(),
             unconstrained_inputs: Vec::new(),
             constrains_output: true,
@@ -748,6 +2086,42 @@ mod tests {
             spec_refs: Vec::new(),
             exempt: None,
             body_hash: "abc".to_owned(),
+        }
+    }
+
+    fn sample_free_fn(
+        id: &str,
+        inputs: Vec<(&str, &str)>,
+        requires: &[&str],
+        ensures: &[&str],
+    ) -> ContractItem {
+        sample_item(id, ItemKind::Fn, inputs, "u16", requires, ensures)
+    }
+
+    fn sample_struct_with_invariant(id: &str, inv: &str) -> ContractItem {
+        ContractItem {
+            id: id.to_owned(),
+            kind: ItemKind::Struct,
+            visibility: Visibility::Pub,
+            file: "src/lib.rs".to_owned(),
+            line: 1,
+            signature: format!("struct {id}"),
+            status: ContractStatus::Contracted,
+            opaque: false,
+            generics: Vec::new(),
+            inputs: Vec::new(),
+            output_ty: String::new(),
+            calls: Vec::new(),
+            unconstrained_inputs: Vec::new(),
+            constrains_output: false,
+            exit_points: 0,
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            invariants: vec![inv.to_owned()],
+            loop_invariants: Vec::new(),
+            spec_refs: Vec::new(),
+            exempt: None,
+            body_hash: "def".to_owned(),
         }
     }
 
@@ -788,6 +2162,7 @@ mod tests {
         assert!(pt.code.contains("my_crate::slice_sum(&vals, &tag)"));
         assert!(pt.code.contains("proptest::collection::vec"));
         assert!(pt.code.contains("SKIPPED `src::lib::needs_self`"));
+        assert!(pt.code.contains("no compatible constructor"));
         assert!(pt.code.contains("SKIPPED `src::lib::custom_arg`"));
         assert!(
             pt.code.contains("!(raw == 0) || (ret == 0)")
@@ -808,6 +2183,224 @@ mod tests {
     }
 
     #[test]
+    fn generates_constructor_backed_self_methods_for_proptest_and_kani() {
+        let items = vec![
+            sample_struct_with_invariant("src::lib::Account", "self.balance <= self.credit_limit"),
+            sample_item(
+                "src::lib::Account::new",
+                ItemKind::Method,
+                vec![("initial", "u64"), ("credit_limit", "u64")],
+                "Result<Self, &'static str>",
+                &["credit_limit > 0"],
+                &["ret.is_ok() => (ret.as_ref().unwrap().balance == initial)"],
+            ),
+            sample_item(
+                "src::lib::Account::withdraw",
+                ItemKind::Method,
+                vec![("self", "&mut self"), ("amount", "u64")],
+                "Result<(), &'static str>",
+                &["amount > 0"],
+                &["ret.is_ok() => (self.balance == old(self.balance) - amount)"],
+            ),
+            sample_item(
+                "src::lib::Orphan::ping",
+                ItemKind::Method,
+                vec![("self", "&self")],
+                "bool",
+                &[],
+                &["ret"],
+            ),
+        ];
+        let manifest = ContractManifest::new(".", items, 0, 0);
+
+        let pt = generate_proptest_suite(&manifest, "bank", false).expect("proptest");
+        assert_eq!(pt.generated, 2);
+        assert_eq!(pt.skipped, 1);
+        assert!(
+            pt.code
+                .contains("bank::Account::new(ctor_initial, ctor_credit_limit)")
+        );
+        assert!(
+            pt.code
+                .contains("proptest::prop_assume!(ctor_credit_limit > 0);")
+        );
+        assert!(pt.code.contains("Err(_) => return Ok(()),"));
+        assert!(pt.code.contains("let mut __self = match"));
+        assert!(pt.code.contains("__self . balance") || pt.code.contains("__self.balance"));
+        assert!(pt.code.contains("let ret = __self.withdraw(amount);"));
+        assert!(
+            pt.code
+                .contains("::rattle_contracts::Invariant::check_invariant(&__self)")
+        );
+        assert!(
+            pt.code
+                .contains("SKIPPED `src::lib::Orphan::ping`: no compatible constructor")
+        );
+
+        let kani = generate_kani_harnesses(&manifest, "bank", false).expect("kani");
+        assert_eq!(kani.generated, 2);
+        assert_eq!(kani.skipped, 1);
+        assert!(
+            kani.code
+                .contains("let ctor_credit_limit: u64 = kani::any();")
+        );
+        assert!(kani.code.contains("kani::assume(ctor_credit_limit > 0);"));
+        assert!(
+            kani.code
+                .contains("bank::Account::new(ctor_initial, ctor_credit_limit)")
+        );
+        assert!(kani.code.contains("Err(_) => return,"));
+        assert!(kani.code.contains("let ret = __self.withdraw(amount);"));
+        assert!(
+            kani.code
+                .contains("::rattle_contracts::Invariant::check_invariant(&__self)")
+        );
+    }
+
+    #[test]
+    fn generates_expanded_types_tuples_arrays_results_collections_and_refs() {
+        let items = vec![
+            sample_free_fn(
+                "src::lib::tuple_and_array",
+                vec![
+                    ("pair", "(u16, bool)"),
+                    ("arr", "[u8; 4]"),
+                    ("res", "Result<u32, u8>"),
+                    ("opt", "Option<u16>"),
+                    ("r_ref", "&u32"),
+                    ("r_mut", "&mut u16"),
+                ],
+                &[],
+                &["ret >= 0"],
+            ),
+            sample_free_fn(
+                "src::lib::collections_fn",
+                vec![
+                    ("bs", "BTreeSet<u16>"),
+                    ("hs", "HashSet<u16>"),
+                    ("bm", "BTreeMap<u16, u32>"),
+                    ("hm", "HashMap<u16, u32>"),
+                ],
+                &[],
+                &["ret >= 0"],
+            ),
+        ];
+        let manifest = ContractManifest::new(".", items, 0, 0);
+
+        let pt = generate_proptest_suite(&manifest, "my_crate", false).expect("proptest");
+        assert_eq!(pt.generated, 2);
+        assert_eq!(pt.skipped, 0);
+        assert!(pt.code.contains("proptest::array::uniform4"));
+        assert!(pt.code.contains("proptest::prop_oneof!"));
+        assert!(pt.code.contains("proptest::option::of"));
+        assert!(pt.code.contains("proptest::collection::btree_set"));
+        assert!(pt.code.contains("proptest::collection::hash_set"));
+        assert!(pt.code.contains("proptest::collection::btree_map"));
+        assert!(pt.code.contains("proptest::collection::hash_map"));
+        assert!(pt.code.contains("let mut r_mut = r_mut;"));
+        assert!(pt.code.contains("&r_ref"));
+        assert!(pt.code.contains("&mut r_mut"));
+
+        let kani = generate_kani_harnesses(&manifest, "my_crate", false).expect("kani");
+        assert_eq!(kani.generated, 1);
+        assert_eq!(kani.skipped, 1);
+        assert!(
+            kani.code.contains("let pair: (u16 , bool) = kani::any();")
+                || kani.code.contains("let pair: (u16, bool) = kani::any();")
+        );
+        assert!(kani.code.contains("Option < u16 >") || kani.code.contains("Option<u16>"));
+        assert!(kani.code.contains("Result < u32 , u8 >") || kani.code.contains("Result<u32, u8>"));
+    }
+
+    #[test]
+    fn respects_arbitrary_and_type_bindings_options() {
+        let mut generic_item = sample_free_fn(
+            "src::lib::identity",
+            vec![("val", "T")],
+            &[],
+            &["ret == val"],
+        );
+        generic_item.generics = vec!["T".to_owned()];
+        generic_item.signature = "pub fn identity<T>(val: T) -> T".to_owned();
+
+        let custom_item = sample_free_fn(
+            "src::lib::process_cfg",
+            vec![("cfg", "MyConfig")],
+            &[],
+            &["ret > 0"],
+        );
+
+        let manifest = ContractManifest::new(".", vec![generic_item, custom_item], 0, 0);
+
+        let skipped = generate_proptest_suite_with_options(
+            &manifest,
+            "my_crate",
+            false,
+            &CodegenOptions::default(),
+        )
+        .expect("default");
+        assert_eq!(skipped.generated, 0);
+        assert_eq!(skipped.skipped, 2);
+        assert!(skipped.code.contains("require --type-binding T=<Type>"));
+
+        let mut bindings = BTreeMap::new();
+        bindings.insert("T".to_owned(), "u32".to_owned());
+        let opts = CodegenOptions {
+            arbitrary: true,
+            type_bindings: bindings,
+        };
+
+        let pt = generate_proptest_suite_with_options(&manifest, "my_crate", false, &opts)
+            .expect("proptest with opts");
+        assert_eq!(pt.generated, 2);
+        assert_eq!(pt.skipped, 0);
+        assert!(pt.code.contains("fn any_arbitrary<"));
+        assert!(pt.code.contains("arbitrary::Unstructured::new"));
+        assert!(pt.code.contains("any_arbitrary::<MyConfig>()"));
+        assert!(pt.code.contains("my_crate::identity::<u32>(val)"));
+
+        let kani = generate_kani_harnesses_with_options(&manifest, "my_crate", false, &opts)
+            .expect("kani with opts");
+        assert_eq!(kani.generated, 2);
+        assert_eq!(kani.skipped, 0);
+        assert!(kani.code.contains("let cfg: MyConfig = kani::any();"));
+        assert!(kani.code.contains("my_crate::identity::<u32>(val)"));
+
+        let mut generic_ctor = sample_item(
+            "src::lib::Boxed < T >::with_capacity",
+            ItemKind::Method,
+            vec![("cap", "usize")],
+            "Option<Self>",
+            &["cap > 0"],
+            &["ret.is_some()"],
+        );
+        generic_ctor.generics = vec!["T".to_owned()];
+        let mut generic_method = sample_item(
+            "src::lib::Boxed < T >::push",
+            ItemKind::Method,
+            vec![("self", "&mut self"), ("val", "T")],
+            "bool",
+            &[],
+            &["ret"],
+        );
+        generic_method.generics = vec!["T".to_owned()];
+        generic_method.signature = "pub fn push(&mut self, val: T) -> bool".to_owned();
+        let generic_manifest = ContractManifest::new(".", vec![generic_ctor, generic_method], 0, 0);
+        let pt_gen =
+            generate_proptest_suite_with_options(&generic_manifest, "my_crate", false, &opts)
+                .expect("generic self method");
+        assert_eq!(pt_gen.generated, 2);
+        assert!(
+            pt_gen
+                .code
+                .contains("my_crate::Boxed::<u32>::with_capacity")
+        );
+        assert!(pt_gen.code.contains("Some(v) => v,"));
+        assert!(pt_gen.code.contains("None => return Ok(()),"));
+        assert!(pt_gen.code.contains("let ret = __self.push(val);"));
+    }
+
+    #[test]
     fn sanitize_handles_keywords_and_digits() {
         assert_eq!(sanitize_ident("type"), "type_arg");
         assert_eq!(sanitize_ident("123abc"), "_123abc");
@@ -822,6 +2415,7 @@ mod tests {
             "old(x) + old(x) == ret.foo",
             true,
             true,
+            false,
             &mut olds,
             &mut seen,
         )
@@ -831,7 +2425,8 @@ mod tests {
         assert!(out.contains("__rattle_old_0"));
 
         let deep = format!("{}true{}", "(".repeat(80), ")".repeat(80));
-        let err = lower_contract_expr(&deep, false, false, &mut olds, &mut seen).unwrap_err();
+        let err =
+            lower_contract_expr(&deep, false, false, false, &mut olds, &mut seen).unwrap_err();
         assert!(err.contains("maximum depth"));
     }
 }

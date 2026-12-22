@@ -44,15 +44,15 @@ pub fn render_tokens(tokens: &TokenStream) -> String {
 fn split_clause_and_message(tokens: TokenStream) -> (TokenStream, Option<TokenStream>) {
     let tts: Vec<TokenTree> = tokens.into_iter().collect();
     for (i, tt) in tts.iter().enumerate() {
-        if let TokenTree::Punct(p) = tt
-            && p.as_char() == ','
-        {
-            let expr_ts: TokenStream = tts[..i].iter().cloned().collect();
-            let rest: TokenStream = tts[i + 1..].iter().cloned().collect();
-            if rest.is_empty() {
-                return (expr_ts, None);
+        if let TokenTree::Punct(p) = tt {
+            if p.as_char() == ',' {
+                let expr_ts: TokenStream = tts[..i].iter().cloned().collect();
+                let rest: TokenStream = tts[i + 1..].iter().cloned().collect();
+                if rest.is_empty() {
+                    return (expr_ts, None);
+                }
+                return (expr_ts, Some(rest));
             }
-            return (expr_ts, Some(rest));
         }
     }
     (tts.into_iter().collect(), None)
@@ -77,13 +77,14 @@ fn rewrite_implication_bounded(tokens: TokenStream, depth: usize) -> syn::Result
     // First find first top-level `=>`.
     let mut split_idx: Option<usize> = None;
     for i in 0..tts.len() {
-        if let TokenTree::Punct(p) = &tts[i]
-            && p.as_char() == '='
-            && p.spacing() == Spacing::Joint
-            && matches!(tts.get(i + 1), Some(TokenTree::Punct(q)) if q.as_char() == '>')
-        {
-            split_idx = Some(i);
-            break;
+        if let TokenTree::Punct(p) = &tts[i] {
+            if p.as_char() == '='
+                && p.spacing() == Spacing::Joint
+                && matches!(tts.get(i + 1), Some(TokenTree::Punct(q)) if q.as_char() == '>')
+            {
+                split_idx = Some(i);
+                break;
+            }
         }
     }
 
@@ -446,21 +447,21 @@ impl VisitMut for OldExtractor {
         if self.err.is_some() {
             return;
         }
-        if let syn::Expr::Call(call) = node
-            && is_bare_old_ident(&call.func)
-        {
-            if call.args.len() != 1 {
-                self.err = Some(syn::Error::new_spanned(
-                    call,
-                    "`old(...)` expects exactly one expression argument",
-                ));
+        if let syn::Expr::Call(call) = node {
+            if is_bare_old_ident(&call.func) {
+                if call.args.len() != 1 {
+                    self.err = Some(syn::Error::new_spanned(
+                        call,
+                        "`old(...)` expects exactly one expression argument",
+                    ));
+                    return;
+                }
+                let arg = call.args[0].clone();
+                let span = call.func.span();
+                let ident = self.record_old(arg, span);
+                *node = syn::parse_quote!(#ident);
                 return;
             }
-            let arg = call.args[0].clone();
-            let span = call.func.span();
-            let ident = self.record_old(arg, span);
-            *node = syn::parse_quote!(#ident);
-            return;
         }
         visit_mut::visit_expr_mut(self, node);
     }

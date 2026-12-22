@@ -2,14 +2,14 @@ pub mod diff;
 pub mod graph;
 pub mod manifest;
 
-pub use diff::{DiffEntry, DiffKind, ManifestDiff, diff_manifests};
+pub use diff::{diff_manifests, DiffEntry, DiffKind, ManifestDiff};
 pub use graph::{
-    BOUNDARY_MAP_SCHEMA_VERSION, BoundaryEdge, BoundaryFinding, BoundaryFindingKind, BoundaryMap,
-    BoundaryNode, BoundarySummary, build_boundary_map,
+    build_boundary_map, BoundaryEdge, BoundaryFinding, BoundaryFindingKind, BoundaryMap,
+    BoundaryNode, BoundarySummary, BOUNDARY_MAP_SCHEMA_VERSION,
 };
 pub use manifest::{
-    ContractItem, ContractManifest, ContractStatus, ExemptionInfo, ItemKind,
-    MANIFEST_SCHEMA_VERSION, ManifestSummary, ParamSpec, Visibility,
+    validate_schema_version, ContractItem, ContractManifest, ContractStatus, ExemptionInfo,
+    ItemKind, ManifestSummary, ParamSpec, Visibility, MANIFEST_SCHEMA_VERSION,
 };
 
 /// Deterministic 64-bit FNV-1a hash formatted as 16 lowercase hex chars.

@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 use rattle_contracts::prelude::*;
 use rattle_contracts::{
-    ClauseKind, ContractViolation, clear_violation_handler, set_violation_handler,
+    clear_violation_handler, set_violation_handler, ClauseKind, ContractViolation,
 };
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());

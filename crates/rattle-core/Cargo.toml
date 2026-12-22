@@ -1,8 +1,8 @@
 [package]
 name = "rattle-core"
 version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
+edition = "2021"
+rust-version = "1.71"
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -20,3 +20,13 @@ runtime-checks-debug = []
 runtime-checks-off = []
 audit-only = []
 custom-handler = []
+log = ["dep:log"]
+tracing = ["dep:tracing"]
+defmt = ["dep:defmt"]
+portable-atomic = ["dep:portable-atomic"]
+
+[dependencies]
+log = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+defmt = { workspace = true, optional = true }
+portable-atomic = { workspace = true, optional = true }

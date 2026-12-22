@@ -531,7 +531,10 @@ pub fn bad_interior_mut(c: &RefCell<u32>) -> u32 {
     );
     let doc_out = String::from_utf8_lossy(&doc.stdout);
     assert!(
-        doc_out.contains("rattle-contracts doctor (v0.3.0)"),
+        doc_out.contains(&format!(
+            "rattle-contracts doctor (v{})",
+            env!("CARGO_PKG_VERSION")
+        )),
         "{doc_out}"
     );
     assert!(doc_out.contains("rustc:"), "{doc_out}");

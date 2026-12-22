@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use rattle_ir::ManifestSummary;
 
 use crate::scanner::{Diagnostic, Severity};
@@ -7,6 +9,7 @@ pub enum OutputFormat {
     Text,
     Json,
     Github,
+    Sarif,
 }
 
 fn escape_github_data(s: &str) -> String {
@@ -96,5 +99,157 @@ pub fn render_diagnostics(
             });
             serde_json::to_string_pretty(&payload).map_err(|e| format!("json error: {e}"))
         }
+        OutputFormat::Sarif => render_sarif(diags),
+    }
+}
+
+fn sarif_level(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Error => "error",
+        Severity::Warning => "warning",
+    }
+}
+
+fn render_sarif(diags: &[Diagnostic]) -> Result<String, String> {
+    let mut rule_levels: BTreeMap<&str, &str> = BTreeMap::new();
+    for d in diags {
+        let lvl = sarif_level(d.severity);
+        rule_levels
+            .entry(d.rule.as_str())
+            .and_modify(|cur| {
+                if lvl == "error" {
+                    *cur = "error";
+                }
+            })
+            .or_insert(lvl);
+    }
+
+    let rules: Vec<serde_json::Value> = rule_levels
+        .into_iter()
+        .map(|(rule_id, level)| {
+            serde_json::json!({
+                "id": rule_id,
+                "shortDescription": {
+                    "text": rule_id
+                },
+                "defaultConfiguration": {
+                    "level": level
+                }
+            })
+        })
+        .collect();
+
+    let results: Vec<serde_json::Value> = diags
+        .iter()
+        .map(|d| {
+            serde_json::json!({
+                "ruleId": d.rule,
+                "level": sarif_level(d.severity),
+                "message": {
+                    "text": d.message
+                },
+                "locations": [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": {
+                                "uri": d.file.replace('\\', "/")
+                            },
+                            "region": {
+                                "startLine": d.line.max(1)
+                            }
+                        }
+                    }
+                ]
+            })
+        })
+        .collect();
+
+    let sarif = serde_json::json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "cargo-rattle-contracts",
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "informationUri": env!("CARGO_PKG_REPOSITORY"),
+                        "rules": rules,
+                    }
+                },
+                "results": results,
+            }
+        ]
+    });
+    serde_json::to_string_pretty(&sarif).map_err(|e| format!("sarif json error: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sarif_output_has_valid_v210_schema_and_deduped_rules() {
+        let diags = vec![
+            Diagnostic {
+                severity: Severity::Error,
+                rule: "missing_contract".to_owned(),
+                item_id: "demo::a".to_owned(),
+                file: "src/lib.rs".to_owned(),
+                line: 10,
+                message: "missing on a".to_owned(),
+                baseline_eligible: true,
+            },
+            Diagnostic {
+                severity: Severity::Warning,
+                rule: "missing_contract".to_owned(),
+                item_id: "demo::b".to_owned(),
+                file: "src/lib.rs".to_owned(),
+                line: 20,
+                message: "missing on b (baselined)".to_owned(),
+                baseline_eligible: true,
+            },
+            Diagnostic {
+                severity: Severity::Warning,
+                rule: "opaque_boundary_entry".to_owned(),
+                item_id: "demo::c".to_owned(),
+                file: "src/mod.rs".to_owned(),
+                line: 0,
+                message: "crosses opaque".to_owned(),
+                baseline_eligible: false,
+            },
+        ];
+        let summary = ManifestSummary {
+            total_checked: 3,
+            contracted: 1,
+            exempt: 0,
+            missing: 2,
+            coverage_pct: 33.33,
+            tautology_warnings: 0,
+            opaque_violations: 0,
+        };
+        let rendered = render_diagnostics(&diags, &summary, OutputFormat::Sarif).expect("sarif");
+        let v: serde_json::Value = serde_json::from_str(&rendered).expect("valid json");
+        assert_eq!(
+            v["$schema"],
+            "https://json.schemastore.org/sarif-2.1.0.json"
+        );
+        assert_eq!(v["version"], "2.1.0");
+        assert_eq!(
+            v["runs"][0]["tool"]["driver"]["name"],
+            "cargo-rattle-contracts"
+        );
+        assert_eq!(
+            v["runs"][0]["tool"]["driver"]["rules"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(v["runs"][0]["results"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            v["runs"][0]["results"][2]["locations"][0]["physicalLocation"]["region"]["startLine"],
+            1
+        );
     }
 }

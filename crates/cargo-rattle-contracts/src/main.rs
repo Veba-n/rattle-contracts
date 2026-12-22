@@ -5,7 +5,7 @@ mod report;
 mod scanner;
 mod templates;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -80,6 +80,9 @@ enum InnerCmd {
         /// Emit warnings for inputs/outputs lacking `requires`/`ensures` constraints.
         #[arg(long)]
         warn_io_gaps: bool,
+        /// Emit warnings when non-opaque functions call into `#[opaque]` boundaries.
+        #[arg(long)]
+        warn_opaque_entries: bool,
     },
     /// Map inputs, outputs, contracts, and caller->callee boundaries across the workspace.
     Map {
@@ -142,6 +145,12 @@ enum InnerCmd {
         crate_name: Option<String>,
         #[arg(long)]
         include_private: bool,
+        /// Generate `arbitrary::Arbitrary` fallback strategies for unknown parameter types.
+        #[arg(long)]
+        arbitrary: bool,
+        /// Bind generic type parameter to a concrete type (`T=u32`), repeatable.
+        #[arg(long = "type-binding", value_name = "PARAM=TYPE")]
+        type_binding: Vec<String>,
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
@@ -162,6 +171,12 @@ enum InnerCmd {
         crate_name: Option<String>,
         #[arg(long)]
         include_private: bool,
+        /// Fall back to `kani::any::<T>()` for unknown parameter types.
+        #[arg(long)]
+        arbitrary: bool,
+        /// Bind generic type parameter to a concrete type (`T=u32`), repeatable.
+        #[arg(long = "type-binding", value_name = "PARAM=TYPE")]
+        type_binding: Vec<String>,
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
@@ -172,6 +187,7 @@ enum CliFormat {
     Text,
     Json,
     Github,
+    Sarif,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -220,6 +236,7 @@ fn run(cmd: InnerCmd) -> Result<ExitCode, String> {
             manifest,
             deny_unchecked_calls,
             warn_io_gaps,
+            warn_opaque_entries,
         } => cmd_check(
             &root,
             config.as_deref(),
@@ -230,10 +247,12 @@ fn run(cmd: InnerCmd) -> Result<ExitCode, String> {
                 CliFormat::Text => OutputFormat::Text,
                 CliFormat::Json => OutputFormat::Json,
                 CliFormat::Github => OutputFormat::Github,
+                CliFormat::Sarif => OutputFormat::Sarif,
             },
             manifest.as_deref(),
             deny_unchecked_calls,
             warn_io_gaps,
+            warn_opaque_entries,
         ),
         InnerCmd::Map {
             root,
@@ -275,6 +294,8 @@ fn run(cmd: InnerCmd) -> Result<ExitCode, String> {
             manifest,
             crate_name,
             include_private,
+            arbitrary,
+            type_binding,
             output,
         } => cmd_codegen(
             CodegenTarget::Proptest,
@@ -283,6 +304,8 @@ fn run(cmd: InnerCmd) -> Result<ExitCode, String> {
             manifest.as_deref(),
             crate_name.as_deref(),
             include_private,
+            arbitrary,
+            &type_binding,
             output.as_deref(),
         ),
         InnerCmd::Kani {
@@ -291,6 +314,8 @@ fn run(cmd: InnerCmd) -> Result<ExitCode, String> {
             manifest,
             crate_name,
             include_private,
+            arbitrary,
+            type_binding,
             output,
         } => cmd_codegen(
             CodegenTarget::Kani,
@@ -299,6 +324,8 @@ fn run(cmd: InnerCmd) -> Result<ExitCode, String> {
             manifest.as_deref(),
             crate_name.as_deref(),
             include_private,
+            arbitrary,
+            &type_binding,
             output.as_deref(),
         ),
         InnerCmd::Doctor { root } => cmd_doctor(&root),
@@ -352,6 +379,7 @@ fn cmd_check(
     manifest_out: Option<&Path>,
     deny_unchecked_calls: bool,
     warn_io_gaps: bool,
+    warn_opaque_entries: bool,
 ) -> Result<ExitCode, String> {
     let cfg = RattleConfig::load_or_default(root, config_path)?;
     let scope = if strict { Some(Scope::All) } else { None };
@@ -362,7 +390,7 @@ fn cmd_check(
 
     let mut scan = scan_workspace(root, &cfg, scope, changed.as_ref())?;
 
-    if deny_unchecked_calls || warn_io_gaps {
+    if deny_unchecked_calls || warn_io_gaps || warn_opaque_entries {
         let map = build_boundary_map(&scan.manifest);
         for f in map.findings {
             match f.kind {
@@ -384,6 +412,17 @@ fn cmd_check(
                     scan.diagnostics.push(Diagnostic {
                         severity: Severity::Warning,
                         rule: f.kind.as_str().to_owned(),
+                        item_id: f.item_id,
+                        file: f.file,
+                        line: f.line,
+                        message: f.message,
+                        baseline_eligible: false,
+                    });
+                }
+                BoundaryFindingKind::OpaqueBoundaryEntry if warn_opaque_entries => {
+                    scan.diagnostics.push(Diagnostic {
+                        severity: Severity::Warning,
+                        rule: "opaque_boundary_entry".to_owned(),
                         item_id: f.item_id,
                         file: f.file,
                         line: f.line,
@@ -551,6 +590,7 @@ enum CodegenTarget {
     Kani,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_codegen(
     target: CodegenTarget,
     root: &Path,
@@ -558,8 +598,14 @@ fn cmd_codegen(
     manifest_path: Option<&Path>,
     crate_name: Option<&str>,
     include_private: bool,
+    arbitrary: bool,
+    type_binding: &[String],
     output: Option<&Path>,
 ) -> Result<ExitCode, String> {
+    let opts = codegen::CodegenOptions {
+        arbitrary,
+        type_bindings: parse_type_bindings(type_binding)?,
+    };
     let manifest = match manifest_path {
         Some(mp) => {
             let raw = read_to_string_bounded(mp, MAX_JSON_BYTES)?;
@@ -582,12 +628,18 @@ fn cmd_codegen(
         .unwrap_or_else(|| codegen::detect_crate_name(root));
 
     let suite = match target {
-        CodegenTarget::Proptest => {
-            codegen::generate_proptest_suite(&manifest, &resolved_crate, include_private)?
-        }
-        CodegenTarget::Kani => {
-            codegen::generate_kani_harnesses(&manifest, &resolved_crate, include_private)?
-        }
+        CodegenTarget::Proptest => codegen::generate_proptest_suite_with_options(
+            &manifest,
+            &resolved_crate,
+            include_private,
+            &opts,
+        )?,
+        CodegenTarget::Kani => codegen::generate_kani_harnesses_with_options(
+            &manifest,
+            &resolved_crate,
+            include_private,
+            &opts,
+        )?,
     };
 
     if let Some(path) = output {
@@ -782,4 +834,45 @@ fn git_changed_rs_files(root: &Path, git_ref: &str) -> Result<BTreeSet<String>, 
         }
     }
     Ok(files)
+}
+
+fn parse_type_bindings(raw: &[String]) -> Result<BTreeMap<String, String>, String> {
+    let mut map = BTreeMap::new();
+    for entry in raw {
+        let (param, concrete) = entry.split_once('=').ok_or_else(|| {
+            format!("invalid --type-binding `{entry}`: expected `PARAM=TYPE` (e.g. `T=u32`)")
+        })?;
+        let param = param.trim();
+        let concrete = concrete.trim();
+        if param.is_empty() || concrete.is_empty() {
+            return Err(format!(
+                "invalid --type-binding `{entry}`: both parameter and concrete type must be non-empty"
+            ));
+        }
+        if !param.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(format!(
+                "invalid --type-binding `{entry}`: parameter name `{param}` must be an identifier"
+            ));
+        }
+        map.insert(param.to_owned(), concrete.to_owned());
+    }
+    Ok(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn type_binding_parser_validates_syntax() {
+        let parsed =
+            parse_type_bindings(&["T=u32".to_owned(), " K = String ".to_owned()]).expect("valid");
+        assert_eq!(parsed.get("T").map(String::as_str), Some("u32"));
+        assert_eq!(parsed.get("K").map(String::as_str), Some("String"));
+
+        assert!(parse_type_bindings(&["missing_eq".to_owned()]).is_err());
+        assert!(parse_type_bindings(&["=u32".to_owned()]).is_err());
+        assert!(parse_type_bindings(&["T=".to_owned()]).is_err());
+        assert!(parse_type_bindings(&["bad-name=u32".to_owned()]).is_err());
+    }
 }

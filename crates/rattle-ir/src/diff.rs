@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::{ContractItem, ContractManifest, ContractStatus};
+use crate::manifest::{ContractItem, ContractManifest, ContractStatus, MANIFEST_SCHEMA_VERSION};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -59,8 +59,14 @@ pub struct DiffEntry {
     pub new_ensures: Vec<String>,
 }
 
+fn default_schema_v1() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestDiff {
+    #[serde(default = "default_schema_v1")]
+    pub schema_version: u32,
     pub entries: Vec<DiffEntry>,
     pub has_removed_contracts: bool,
 }
@@ -227,6 +233,7 @@ pub fn diff_manifests(old: &ContractManifest, new: &ContractManifest) -> Manifes
     }
 
     ManifestDiff {
+        schema_version: MANIFEST_SCHEMA_VERSION,
         entries,
         has_removed_contracts,
     }
@@ -288,6 +295,7 @@ mod tests {
             file: "src/lib.rs".to_owned(),
             line: 10,
             signature: format!("pub fn {id}()"),
+            generics: Vec::new(),
             status: if req.is_empty() && ens.is_empty() {
                 ContractStatus::Missing
             } else {
@@ -346,6 +354,7 @@ mod tests {
     #[test]
     fn escapes_markdown_table_pipes_and_newlines() {
         let diff = ManifestDiff {
+            schema_version: MANIFEST_SCHEMA_VERSION,
             entries: vec![DiffEntry {
                 id: "a|b\nc".to_owned(),
                 file: "src/x|y.rs".to_owned(),

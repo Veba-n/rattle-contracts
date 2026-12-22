@@ -4,7 +4,7 @@ use syn::parse_macro_input;
 mod lower;
 mod parse;
 
-use parse::{ParsedContracts, parse_clause, parse_contract_args, parse_exempt_args};
+use parse::{parse_clause, parse_contract_args, parse_exempt_args, ParsedContracts};
 
 /// Unified contract attribute combining `requires(...)`, `ensures(...)`,
 /// `ok_ensures(...)`, `err_ensures(...)`, `some_ensures(...)`, `none_ensures(...)`,
@@ -140,5 +140,11 @@ pub fn exempt(attr: TokenStream, item: TokenStream) -> TokenStream {
     if let Err(err) = parse_exempt_args(attr.into()) {
         return err.into_compile_error().into();
     }
-    item
+    match syn::parse::<syn::ItemFn>(item.clone()) {
+        Ok(mut item_fn) => {
+            lower::inject_hir_marker(&mut item_fn.block, "__RATTLE_MARKER_EXEMPT");
+            quote::quote!(#item_fn).into()
+        }
+        Err(_) => item,
+    }
 }

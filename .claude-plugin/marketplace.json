@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
   "name": "rattle-contracts",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Design-by-Contract plugin and skill for Rust projects using rattle-contracts and cargo-rattle-contracts.",
   "owner": {
     "name": "Veba-n",
@@ -10,7 +10,7 @@
   "plugins": [
     {
       "name": "rattle-contracts",
-      "description": "Enforce Design-by-Contract in Rust (MSRV 1.88+) with rattle-contracts macros, baseline ratcheting, PR contract diffs, and proptest/Kani harness generation.",
+      "description": "Enforce Design-by-Contract in Rust (libs MSRV 1.71+, CLI 1.88+) with rattle-contracts macros, baseline ratcheting, SARIF/opaque checks, PR contract diffs, and proptest/Kani harness generation.",
       "author": {
         "name": "Veba-n",
         "url": "https://github.com/Veba-n"

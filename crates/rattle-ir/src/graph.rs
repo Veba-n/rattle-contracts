@@ -30,21 +30,33 @@ impl BoundaryFindingKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoundaryNode {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub file: String,
+    #[serde(default)]
     pub line: usize,
     pub status: ContractStatus,
+    #[serde(default)]
     pub opaque: bool,
+    #[serde(default)]
     pub inputs: Vec<ParamSpec>,
+    #[serde(default)]
     pub output_ty: String,
+    #[serde(default)]
     pub entry_guards: usize,
+    #[serde(default)]
     pub exit_guarantees: usize,
+    #[serde(default)]
     pub exit_points: usize,
+    #[serde(default)]
     pub unconstrained_inputs: Vec<String>,
+    #[serde(default)]
     pub constrains_output: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BoundaryEdge {
     pub caller: String,
     pub callee: String,
@@ -57,14 +69,20 @@ pub struct BoundaryEdge {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoundaryFinding {
     pub kind: BoundaryFindingKind,
+    #[serde(default)]
     pub item_id: String,
+    #[serde(default)]
     pub file: String,
+    #[serde(default)]
     pub line: usize,
+    #[serde(default)]
     pub target: Option<String>,
+    #[serde(default)]
     pub message: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BoundarySummary {
     pub nodes: usize,
     pub edges: usize,
@@ -74,7 +92,8 @@ pub struct BoundarySummary {
     pub unconstrained_output_items: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BoundaryMap {
     pub schema_version: u32,
     pub nodes: Vec<BoundaryNode>,
@@ -478,6 +497,7 @@ mod tests {
             file: "src/app.rs".to_owned(),
             line: 5,
             signature: "pub fn outer(x: u32, unused: u32) -> u32".to_owned(),
+            generics: Vec::new(),
             status: ContractStatus::Contracted,
             opaque: false,
             inputs: vec![
@@ -516,6 +536,7 @@ mod tests {
             file: "src/app.rs".to_owned(),
             line: 15,
             signature: "pub fn uncontracted() -> u32".to_owned(),
+            generics: Vec::new(),
             status: ContractStatus::Missing,
             opaque: false,
             inputs: Vec::new(),
@@ -539,6 +560,7 @@ mod tests {
             file: "src/core.rs".to_owned(),
             line: 3,
             signature: "pub fn secret_op() -> u32".to_owned(),
+            generics: Vec::new(),
             status: ContractStatus::Contracted,
             opaque: true,
             inputs: Vec::new(),
@@ -580,6 +602,7 @@ mod tests {
             file: "src/lib.rs".to_owned(),
             line: 1,
             signature: "pub fn evil()".to_owned(),
+            generics: Vec::new(),
             status: ContractStatus::Contracted,
             opaque: false,
             inputs: Vec::new(),

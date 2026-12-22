@@ -9,10 +9,10 @@
 #[doc(hidden)]
 pub use rattle_core as __core;
 
-pub use rattle_core::{CHECKS_ENABLED, ClauseKind, ContractViolation, Invariant, implies};
+pub use rattle_core::{implies, ClauseKind, ContractViolation, Invariant, CHECKS_ENABLED};
 
 #[cfg(feature = "custom-handler")]
-pub use rattle_core::{ViolationHandler, clear_violation_handler, set_violation_handler};
+pub use rattle_core::{clear_violation_handler, set_violation_handler, ViolationHandler};
 
 pub use rattle_macros::{
     contract, ensures, exempt, invariant, loop_invariant, opaque, requires, spec, spec_fn,
@@ -21,8 +21,8 @@ pub use rattle_macros::{
 /// Re-exports the full contract DSL for ergonomic `use rattle_contracts::prelude::*;`.
 pub mod prelude {
     pub use crate::{
-        Invariant, contract, ensures, exempt, implies, invariant, loop_invariant, opaque, requires,
-        spec, spec_fn,
+        contract, ensures, exempt, implies, invariant, loop_invariant, opaque, requires, spec,
+        spec_fn, Invariant,
     };
 }
 

@@ -21,11 +21,14 @@ jobs:
       - run: cargo test -p rattle-contracts --features custom-handler --test custom_handler_boundary
       - run: cargo test -p rattle-contracts --release --no-default-features --features "std,runtime-checks" --test boundary_matrix
       - run: cargo check -p rattle-core --no-default-features
+      - run: cargo check -p rattle-core --no-default-features --features defmt
       - run: cargo check -p rattle-contracts --no-default-features --features runtime-checks-debug
       - run: cargo check -p rattle-contracts --no-default-features --features "audit-only,custom-handler,runtime-checks"
       - run: cargo check --workspace --examples
       - run: cargo check --manifest-path examples/no_std_sensor/Cargo.toml
-      - run: cargo run -p cargo-rattle-contracts -- check --deny-unchecked-calls --manifest target/rattle-manifest.json
+      - run: cargo run -p cargo-rattle-contracts -- check --deny-unchecked-calls --warn-opaque-entries --manifest target/rattle-manifest.json
+      - run: cargo run -p cargo-rattle-contracts -- check --format sarif > target/rattle.sarif
+      - run: python3 -c "import json; d = json.load(open('target/rattle.sarif')); assert d['version'] == '2.1.0'"
       - run: cargo run -p cargo-rattle-contracts -- map --format mermaid -o target/boundary-map.mmd
 
   msrv:
@@ -35,3 +38,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88.0
       - run: cargo check --workspace --lib --bins
       - run: cargo check --manifest-path examples/no_std_sensor/Cargo.toml
+
+  msrv-libs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.71.0
+      - run: cargo check -p rattle-core -p rattle-ir -p rattle-macros -p rattle-contracts --lib
+      - run: cargo check -p rattle-core --no-default-features
+      - run: cargo check -p rattle-contracts --no-default-features --features "runtime-checks-debug,log,tracing,portable-atomic"

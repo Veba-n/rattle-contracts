@@ -1,0 +1,43 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.4.0] - 2026-12-22
+
+### Added
+- **Split MSRV support:** Library crates (`rattle-core`, `rattle-ir`, `rattle-macros`, `rattle-contracts`) now target Rust `1.71+` (Edition 2021), verified by a dedicated `msrv-libs` CI job, while `cargo-rattle-contracts` targets Rust `1.88+` (Edition 2024).
+- **Optional `rattle-core` / `rattle-contracts` ecosystem backends:**
+  - `log` and `tracing` structured violation logging before panic / `audit-only` return.
+  - `defmt` (`defmt::Format` for `ClauseKind` and `ContractViolation<'_>`, plus `defmt::error!` emission).
+  - `portable-atomic` support for `custom-handler` on embedded targets lacking native pointer CAS atomics (e.g., `thumbv6m-none-eabi`).
+- **SARIF `2.1.0` & opaque boundary warnings:**
+  - `cargo rattle-contracts check --format sarif` emits SARIF `2.1.0` JSON for GitHub Code Scanning.
+  - `cargo rattle-contracts check --warn-opaque-entries` emits `opaque_boundary_entry` warnings from the boundary map.
+- **External contract attribute recognition & out-of-line module propagation:**
+  - `policy.external_contract_attrs` in `rattle.toml` allows treating `contracts::*`, `kani::*`, or `core::contracts::*` attributes as contracted during gradual migration.
+  - Out-of-line `mod foo;` declarations with `#[opaque]` or `#[spec]` propagate their context into `foo.rs` / `foo/mod.rs`.
+  - Scanner extracts generic type parameters into `ContractItem::generics`.
+- **Expanded `proptest` and `kani` codegen:**
+  - Constructor-backed `&self` / `&mut self` method generation (discovering `new`, `with_capacity`, `default` returning `Self`, `Option<Self>`, or `Result<Self, _>`, enforcing constructor `requires`, and asserting `Invariant::check_invariant(&__self)` when the owning type declares `#[invariant]`).
+  - Support for tuples `(A, B, ...)`, fixed arrays `[T; N]` (`N <= 32`), `Result<T, E>`, `Option<T>`, `BTreeSet`/`HashSet`/`BTreeMap`/`HashMap` (proptest), `&T`, and `&mut T`.
+  - `--arbitrary` fallback (`any_arbitrary::<T>()` via `arbitrary::Unstructured` for proptest; `kani::any::<T>()` for Kani).
+  - `--type-binding T=<Type>` to instantiate generic functions and methods.
+- **Nightly `rattle-lint` improvements:** Stable `__RATTLE_MARKER_*` HIR marker emission from `rattle-macros`, trait-impl/derive false-positive filtering, `#[spec_fn]` type-resolved interior-mutability checks across signatures and bodies, and `RATTLE_LINT_DENY=1`.
+- **Release & maturity infrastructure:** Cross-platform `cargo-binstall` + agent-plugin release workflow (`.github/workflows/release.yml`), `SECURITY.md`, and [docs/ecosystem-and-migration.md](docs/ecosystem-and-migration.md).
+
+### Changed
+- `ContractManifest::from_json` and `BaselineFile::load` validate `schema_version == 1` strictly via `rattle_ir::validate_schema_version`, while preserving backward compatibility with `v0.3.0` manifests, baselines, and diffs through additive `#[serde(default)]` fields.
+- `rattle-macros` lowers async postcondition wrappers using `async { ... }.await` for Rust `1.71+` compatibility.
+
+## [0.3.0] - 2026-12-21
+
+### Added
+- Initial public workspace release of `rattle-contracts`, `rattle-core`, `rattle-macros`, `rattle-ir`, and `cargo-rattle-contracts`.
+- `#![no_std]` runtime contract checks (`CHECKS_ENABLED`, `audit-only`, `custom-handler`, `Invariant`, `OldCapture`).
+- Proc-macro DSL: `#[contract]`, `#[requires]`, `#[ensures]`, `#[invariant]`, `#[loop_invariant]`, `#[spec]`, `#[spec_fn]`, `#[opaque]`, `#[exempt]`, and `loop_check!`.
+- Deterministic `rattle-ir` manifest (`schema_version = 1`), FNV-1a body hashing, boundary map, and PR contract diffing (`ImplOnlyChanged` vs contract edits).
+- Stable `syn`-based CLI (`init`, `check`, `map`, `baseline`, `manifest`, `diff`, `proptest`, `kani`, `doctor`) with ratchet baselines, tautology detection, syntactic purity checks, and `#[opaque]` leak auditing.
+- Isolated nightly `rattle-lint` companion and bundled Antigravity / Claude Code plugin (`plugins/rattle-contracts`).

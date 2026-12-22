@@ -2,6 +2,16 @@ use serde::{Deserialize, Serialize};
 
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 
+pub fn validate_schema_version(found: u32, expected: u32, kind: &str) -> Result<(), String> {
+    if found == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "unsupported {kind} schema_version {found} (expected {expected})"
+        ))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemKind {
@@ -60,6 +70,8 @@ pub struct ContractItem {
     pub file: String,
     pub line: usize,
     pub signature: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generics: Vec<String>,
     pub status: ContractStatus,
     pub opaque: bool,
     #[serde(default)]
@@ -89,7 +101,8 @@ pub struct ContractItem {
     pub body_hash: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ManifestSummary {
     pub total_checked: usize,
     pub contracted: usize,
@@ -100,7 +113,8 @@ pub struct ManifestSummary {
     pub opaque_violations: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ContractManifest {
     pub schema_version: u32,
     pub workspace_root: String,
@@ -160,6 +174,92 @@ impl ContractManifest {
     }
 
     pub fn from_json(input: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(input)
+        let manifest: Self = serde_json::from_str(input)?;
+        validate_schema_version(manifest.schema_version, MANIFEST_SCHEMA_VERSION, "manifest")
+            .map_err(serde::de::Error::custom)?;
+        Ok(manifest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v0_3_0_manifest_without_generics_deserializes() {
+        let json = r#"{
+            "schema_version": 1,
+            "workspace_root": ".",
+            "items": [
+                {
+                    "id": "demo::withdraw",
+                    "kind": "fn",
+                    "visibility": "pub",
+                    "file": "src/lib.rs",
+                    "line": 12,
+                    "signature": "pub fn withdraw(amount: u64) -> u64",
+                    "status": "contracted",
+                    "opaque": false,
+                    "inputs": [
+                        {
+                            "name": "amount",
+                            "ty": "u64",
+                            "is_self": false,
+                            "is_ref": false,
+                            "is_mut_ref": false
+                        }
+                    ],
+                    "output_ty": "u64",
+                    "calls": [],
+                    "unconstrained_inputs": [],
+                    "constrains_output": true,
+                    "exit_points": 1,
+                    "requires": ["amount > 0"],
+                    "ensures": ["ret >= 0"],
+                    "invariants": [],
+                    "loop_invariants": [],
+                    "spec_refs": [],
+                    "exempt": null,
+                    "body_hash": "deadbeef"
+                }
+            ],
+            "summary": {
+                "total_checked": 1,
+                "contracted": 1,
+                "exempt": 0,
+                "missing": 0,
+                "coverage_pct": 100.0,
+                "tautology_warnings": 0,
+                "opaque_violations": 0
+            }
+        }"#;
+
+        let manifest = ContractManifest::from_json(json).expect("v0.3.0 manifest should parse");
+        assert_eq!(manifest.schema_version, MANIFEST_SCHEMA_VERSION);
+        assert_eq!(manifest.items.len(), 1);
+        assert!(manifest.items[0].generics.is_empty());
+    }
+
+    #[test]
+    fn rejects_unsupported_schema_version() {
+        let json = r#"{
+            "schema_version": 99,
+            "workspace_root": ".",
+            "items": [],
+            "summary": {
+                "total_checked": 0,
+                "contracted": 0,
+                "exempt": 0,
+                "missing": 0,
+                "coverage_pct": 100.0,
+                "tautology_warnings": 0,
+                "opaque_violations": 0
+            }
+        }"#;
+
+        let err = ContractManifest::from_json(json).expect_err("schema_version 99 must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("99"));
+        assert!(msg.contains("expected 1"));
     }
 }

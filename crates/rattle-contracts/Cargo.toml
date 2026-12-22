@@ -1,8 +1,8 @@
 [package]
 name = "rattle-contracts"
 version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
+edition = "2021"
+rust-version = "1.71"
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -20,6 +20,10 @@ runtime-checks-debug = ["rattle-core/runtime-checks-debug"]
 runtime-checks-off = ["rattle-core/runtime-checks-off"]
 audit-only = ["rattle-core/audit-only"]
 custom-handler = ["rattle-core/custom-handler"]
+log = ["rattle-core/log"]
+tracing = ["rattle-core/tracing"]
+defmt = ["rattle-core/defmt"]
+portable-atomic = ["rattle-core/portable-atomic"]
 # Optional nightly bridge emitting `core::contracts::{requires, ensures}` hooks (#128044).
 core-contracts = ["rattle-macros/core-contracts"]
 

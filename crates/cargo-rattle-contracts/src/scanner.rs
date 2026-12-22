@@ -1,5 +1,5 @@
-use std::collections::BTreeSet;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -69,11 +69,7 @@ pub fn scan_workspace(
         if path.extension().and_then(|s| s.to_str()) != Some("rs") {
             continue;
         }
-        let rel = path
-            .strip_prefix(root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = normalize_rel_path(path.strip_prefix(root).unwrap_or(path));
         if !include_set.is_match(&rel) || exclude_set.is_match(&rel) {
             continue;
         }
@@ -86,11 +82,18 @@ pub fn scan_workspace(
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
+    let mut parsed_files = Vec::with_capacity(files.len());
     for (rel, full_path) in files {
         let src = read_to_string_bounded(&full_path, MAX_SOURCE_BYTES)
             .map_err(|e| format!("failed reading {rel}: {e}"))?;
         let file = syn::parse_file(&src).map_err(|e| format!("failed parsing {rel}: {e}"))?;
+        parsed_files.push((rel, file));
+    }
 
+    let mod_contexts = propagate_out_of_line_mod_contexts(&parsed_files);
+
+    for (rel, file) in parsed_files {
+        let ctx = mod_contexts.get(&rel).copied().unwrap_or_default();
         let mod_stem = rel.trim_end_matches(".rs").replace(['/', '\\'], "::");
         let mut visitor = FileScanner {
             file: rel,
@@ -100,9 +103,11 @@ pub fn scan_workspace(
             mod_stack: vec![mod_stem],
             impl_target: None,
             impl_trait: None,
+            impl_generics: Vec::new(),
             current_trait: None,
-            in_spec_mod: false,
-            opaque_depth: 0,
+            trait_generics: Vec::new(),
+            in_spec_mod: ctx.in_spec,
+            opaque_depth: usize::from(ctx.is_opaque),
             items: &mut items,
             diagnostics: &mut diagnostics,
             tautology_warnings: &mut tautology_warnings,
@@ -223,7 +228,9 @@ struct FileScanner<'a> {
     mod_stack: Vec<String>,
     impl_target: Option<String>,
     impl_trait: Option<String>,
+    impl_generics: Vec<String>,
     current_trait: Option<String>,
+    trait_generics: Vec<String>,
     in_spec_mod: bool,
     opaque_depth: usize,
     items: &'a mut Vec<ContractItem>,
@@ -316,8 +323,39 @@ impl FileScanner<'_> {
                     parse_cfg_attr_inner(&list.tokens, line, out);
                 }
             }
-            _ => {}
+            _ => {
+                let attr_path = attr_path_str(attr);
+                if self.matches_external_contract_attr(&attr_path) {
+                    let clause_text = extract_external_clause_text(attr, &attr_path);
+                    let last_seg = attr_path
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(&attr_path)
+                        .to_ascii_lowercase();
+                    if last_seg.contains("req") || last_seg.contains("pre") {
+                        out.requires.push(clause_text);
+                    } else if last_seg.contains("inv") {
+                        out.invariants.push(clause_text);
+                    } else {
+                        out.ensures.push(clause_text);
+                    }
+                }
+            }
         }
+    }
+
+    fn matches_external_contract_attr(&self, attr_path: &str) -> bool {
+        let norm_attr = attr_path.trim_start_matches("::");
+        self.config
+            .policy
+            .external_contract_attrs
+            .iter()
+            .any(|pat| {
+                let norm_pat: String = pat.chars().filter(|c| !c.is_whitespace()).collect();
+                let norm_pat = norm_pat.trim_start_matches("::");
+                !norm_pat.is_empty()
+                    && (norm_attr == norm_pat || norm_attr.ends_with(&format!("::{norm_pat}")))
+            })
     }
 
     fn audit_exempt(&mut self, id: &str, line: usize, ex: &ExemptionInfo) {
@@ -582,6 +620,17 @@ impl FileScanner<'_> {
             ContractStatus::NotApplicable
         };
 
+        let mut generics = if kind == ItemKind::Method {
+            self.impl_generics.clone()
+        } else {
+            Vec::new()
+        };
+        for g in extract_type_param_names(&sig.generics) {
+            if !generics.contains(&g) {
+                generics.push(g);
+            }
+        }
+
         self.items.push(ContractItem {
             id,
             kind,
@@ -591,6 +640,7 @@ impl FileScanner<'_> {
             signature: normalize_ws(&sig_str),
             status,
             opaque: parsed.is_opaque || self.opaque_depth > 0,
+            generics,
             inputs,
             output_ty,
             calls,
@@ -634,36 +684,6 @@ impl<'ast> Visit<'ast> for FileScanner<'_> {
         }
         if parsed.is_opaque {
             self.opaque_depth += 1;
-            // Check inline opaque modules for raw `pub use` leaks of internal items.
-            if let Some((_, items)) = &node.content {
-                let mod_id = self.qualify(&node.ident.to_string());
-                for item in items {
-                    if let syn::Item::Use(u) = item
-                        && matches!(u.vis, syn::Visibility::Public(_))
-                    {
-                        let tree_str = normalize_ws(&u.tree.to_token_stream().to_string());
-                        let leaks_internal = tree_str
-                            .split(|c: char| !c.is_alphanumeric() && c != '_')
-                            .any(|seg| {
-                                matches!(seg, "internal" | "raw") || seg.starts_with("internal_")
-                            });
-                        if leaks_internal {
-                            *self.opaque_violations += 1;
-                            self.diagnostics.push(Diagnostic {
-                                severity: Severity::Error,
-                                rule: "opaque_leak".to_owned(),
-                                item_id: mod_id.clone(),
-                                file: self.file.clone(),
-                                line: span_line(u.span()),
-                                message: format!(
-                                    "`#[opaque]` module `{mod_id}` publicly re-exports internal symbol `{tree_str}`"
-                                ),
-                                baseline_eligible: false,
-                            });
-                        }
-                    }
-                }
-            }
         }
         self.mod_stack.push(node.ident.to_string());
         visit::visit_item_mod(self, node);
@@ -672,6 +692,31 @@ impl<'ast> Visit<'ast> for FileScanner<'_> {
             self.opaque_depth -= 1;
         }
         self.in_spec_mod = prev_spec;
+    }
+
+    fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+        if self.opaque_depth > 0 && matches!(node.vis, syn::Visibility::Public(_)) {
+            let mod_id = self.mod_stack.join("::");
+            let tree_str = normalize_ws(&node.tree.to_token_stream().to_string());
+            let leaks_internal = tree_str
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|seg| matches!(seg, "internal" | "raw") || seg.starts_with("internal_"));
+            if leaks_internal {
+                *self.opaque_violations += 1;
+                self.diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    rule: "opaque_leak".to_owned(),
+                    item_id: mod_id.clone(),
+                    file: self.file.clone(),
+                    line: span_line(node.span()),
+                    message: format!(
+                        "`#[opaque]` module `{mod_id}` publicly re-exports internal symbol `{tree_str}`"
+                    ),
+                    baseline_eligible: false,
+                });
+            }
+        }
+        visit::visit_item_use(self, node);
     }
 
     fn visit_item_struct(&mut self, node: &'ast ItemStruct) {
@@ -716,6 +761,7 @@ impl<'ast> Visit<'ast> for FileScanner<'_> {
                     ContractStatus::NotApplicable
                 },
                 opaque: is_opaque,
+                generics: extract_type_param_names(&node.generics),
                 inputs: Vec::new(),
                 output_ty: String::new(),
                 calls: Vec::new(),
@@ -751,6 +797,7 @@ impl<'ast> Visit<'ast> for FileScanner<'_> {
                     ContractStatus::NotApplicable
                 },
                 opaque: parsed.is_opaque || self.opaque_depth > 0,
+                generics: extract_type_param_names(&node.generics),
                 inputs: Vec::new(),
                 output_ty: String::new(),
                 calls: Vec::new(),
@@ -770,14 +817,23 @@ impl<'ast> Visit<'ast> for FileScanner<'_> {
 
     fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
         let prev = self.current_trait.clone();
+        let prev_generics = std::mem::replace(
+            &mut self.trait_generics,
+            extract_type_param_names(&node.generics),
+        );
         self.current_trait = Some(node.ident.to_string());
         visit::visit_item_trait(self, node);
         self.current_trait = prev;
+        self.trait_generics = prev_generics;
     }
 
     fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
         let prev_target = self.impl_target.clone();
         let prev_trait = self.impl_trait.clone();
+        let prev_generics = std::mem::replace(
+            &mut self.impl_generics,
+            extract_type_param_names(&node.generics),
+        );
         self.impl_target = Some(normalize_ws(&node.self_ty.to_token_stream().to_string()));
         self.impl_trait = node
             .trait_
@@ -786,6 +842,7 @@ impl<'ast> Visit<'ast> for FileScanner<'_> {
         visit::visit_item_impl(self, node);
         self.impl_target = prev_target;
         self.impl_trait = prev_trait;
+        self.impl_generics = prev_generics;
     }
 
     fn visit_item_fn(&mut self, node: &'ast ItemFn) {
@@ -845,6 +902,12 @@ impl<'ast> Visit<'ast> for FileScanner<'_> {
         let output_ty = extract_output_ty(&node.sig.output);
         let unconstrained_inputs = compute_unconstrained_inputs(&inputs, &parsed.raw_clauses);
         let constrains_output = output_ty == "()" || !parsed.ensures.is_empty();
+        let mut generics = self.trait_generics.clone();
+        for g in extract_type_param_names(&node.sig.generics) {
+            if !generics.contains(&g) {
+                generics.push(g);
+            }
+        }
         self.items.push(ContractItem {
             id,
             kind: ItemKind::TraitMethod,
@@ -854,6 +917,7 @@ impl<'ast> Visit<'ast> for FileScanner<'_> {
             signature: normalize_ws(&node.sig.to_token_stream().to_string()),
             status: ContractStatus::Contracted,
             opaque: parsed.is_opaque || self.opaque_depth > 0,
+            generics,
             inputs,
             output_ty,
             calls: Vec::new(),
@@ -1359,6 +1423,191 @@ fn collect_idents_from_stream(ts: TokenStream, depth: usize, out: &mut BTreeSet<
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct ModContext {
+    in_spec: bool,
+    is_opaque: bool,
+}
+
+fn normalize_rel_path(path: &Path) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::Normal(s) => {
+                parts.push(s.to_string_lossy().into_owned());
+            }
+        }
+    }
+    parts.join("/")
+}
+
+fn file_module_base_dir(rel: &str) -> PathBuf {
+    let p = Path::new(rel);
+    let parent = p.parent().unwrap_or(Path::new(""));
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    if matches!(stem, "lib" | "main" | "mod") {
+        parent.to_path_buf()
+    } else {
+        parent.join(stem)
+    }
+}
+
+fn extract_path_attr(attrs: &[Attribute]) -> Option<String> {
+    for attr in attrs {
+        if attr.path().is_ident("path")
+            && let syn::Meta::NameValue(nv) = &attr.meta
+            && let Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(s),
+                ..
+            }) = &nv.value
+        {
+            return Some(s.value());
+        }
+    }
+    None
+}
+
+fn extract_mod_markers(attrs: &[Attribute]) -> (bool, bool) {
+    let mut is_opaque = false;
+    let mut is_spec = false;
+    for attr in attrs {
+        match attr_name(attr).as_deref() {
+            Some("opaque") => is_opaque = true,
+            Some("spec") => is_spec = true,
+            Some("cfg_attr") => {
+                if let Ok(list) = attr.meta.require_list() {
+                    let mut dummy = ParsedAttrs {
+                        requires: Vec::new(),
+                        ensures: Vec::new(),
+                        invariants: Vec::new(),
+                        spec_refs: Vec::new(),
+                        exempt: None,
+                        is_opaque: false,
+                        is_spec: false,
+                        is_spec_fn: false,
+                        raw_clauses: Vec::new(),
+                    };
+                    parse_cfg_attr_inner(&list.tokens, 0, &mut dummy);
+                    is_opaque |= dummy.is_opaque;
+                    is_spec |= dummy.is_spec;
+                }
+            }
+            _ => {}
+        }
+    }
+    (is_opaque, is_spec)
+}
+
+fn collect_mod_edges_from_items(
+    items: &[syn::Item],
+    cur_dir: &Path,
+    cur_ctx: ModContext,
+    out: &mut Vec<(String, ModContext)>,
+) {
+    for item in items {
+        let syn::Item::Mod(m) = item else {
+            continue;
+        };
+        let (mod_opaque, mod_spec) = extract_mod_markers(&m.attrs);
+        let next_ctx = ModContext {
+            in_spec: cur_ctx.in_spec || mod_spec,
+            is_opaque: cur_ctx.is_opaque || mod_opaque,
+        };
+        let path_attr = extract_path_attr(&m.attrs);
+        if let Some((_, inner_items)) = &m.content {
+            let next_dir = match path_attr {
+                Some(p) => cur_dir.join(p),
+                None => cur_dir.join(m.ident.to_string()),
+            };
+            collect_mod_edges_from_items(inner_items, &next_dir, next_ctx, out);
+        } else if next_ctx.is_opaque || next_ctx.in_spec {
+            match path_attr {
+                Some(p) => {
+                    out.push((normalize_rel_path(&cur_dir.join(p)), next_ctx));
+                }
+                None => {
+                    let name = m.ident.to_string();
+                    out.push((
+                        normalize_rel_path(&cur_dir.join(format!("{name}.rs"))),
+                        next_ctx,
+                    ));
+                    out.push((
+                        normalize_rel_path(&cur_dir.join(&name).join("mod.rs")),
+                        next_ctx,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn propagate_out_of_line_mod_contexts(
+    parsed_files: &[(String, syn::File)],
+) -> BTreeMap<String, ModContext> {
+    let mut contexts: BTreeMap<String, ModContext> = parsed_files
+        .iter()
+        .map(|(rel, _)| (rel.clone(), ModContext::default()))
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (rel, file) in parsed_files {
+            let cur_ctx = contexts.get(rel).copied().unwrap_or_default();
+            let base_dir = file_module_base_dir(rel);
+            let mut edges = Vec::new();
+            collect_mod_edges_from_items(&file.items, &base_dir, cur_ctx, &mut edges);
+            for (target_rel, prop_ctx) in edges {
+                if let Some(existing) = contexts.get_mut(&target_rel) {
+                    let updated = ModContext {
+                        in_spec: existing.in_spec || prop_ctx.in_spec,
+                        is_opaque: existing.is_opaque || prop_ctx.is_opaque,
+                    };
+                    if updated != *existing {
+                        *existing = updated;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    contexts
+}
+
+fn attr_path_str(attr: &Attribute) -> String {
+    attr.path()
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
+fn extract_external_clause_text(attr: &Attribute, norm_attr: &str) -> String {
+    match &attr.meta {
+        syn::Meta::List(list) => {
+            let s = normalize_ws(&list.tokens.to_string());
+            if s.is_empty() {
+                norm_attr.to_owned()
+            } else {
+                s
+            }
+        }
+        syn::Meta::NameValue(nv) => normalize_ws(&nv.value.to_token_stream().to_string()),
+        syn::Meta::Path(_) => norm_attr.to_owned(),
+    }
+}
+
+fn extract_type_param_names(generics: &syn::Generics) -> Vec<String> {
+    generics
+        .type_params()
+        .map(|tp| tp.ident.to_string())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1374,5 +1623,125 @@ mod tests {
         assert!(!is_valid_iso_date("2026-02-31"));
         assert!(!is_valid_iso_date("9999-99-99"));
         assert!(!is_valid_iso_date("2026/01/01"));
+    }
+
+    #[test]
+    fn external_contract_attrs_and_generics_and_out_of_line_mods_work() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src/nested")).expect("mkdir");
+        std::fs::write(
+            root.join("src/lib.rs"),
+            r#"
+#[opaque]
+mod a_secret;
+
+#[spec]
+mod b_specs;
+
+#[opaque]
+#[path = "nested/custom_opaque.rs"]
+mod custom_mod;
+
+#[::contracts::requires(x > 0)]
+#[my_crate::contracts::ensures(ret >= x)]
+pub fn ext_fn<T, U: Clone>(x: u32, _v: T, _u: U) -> u32 {
+    x
+}
+
+pub struct Map<K>(K);
+impl<K> Map<K> {
+    #[requires(true)]
+    pub fn get<V>(&self, _k: &K, _v: V) {}
+}
+"#,
+        )
+        .expect("write lib.rs");
+
+        // Alphabetically before `src/lib.rs` to verify order-independent propagation.
+        std::fs::write(
+            root.join("src/a_secret.rs"),
+            r#"
+pub struct Vault {
+    pub raw_key: u64,
+}
+"#,
+        )
+        .expect("write a_secret.rs");
+
+        std::fs::write(
+            root.join("src/b_specs.rs"),
+            r#"
+pub fn uncontracted_spec_helper() {}
+"#,
+        )
+        .expect("write b_specs.rs");
+
+        std::fs::write(
+            root.join("src/nested/custom_opaque.rs"),
+            r#"
+#[requires(n > 0)]
+pub fn hidden_entry(n: u32) -> u32 { n }
+"#,
+        )
+        .expect("write custom_opaque.rs");
+
+        let mut cfg = RattleConfig::default();
+        cfg.policy.external_contract_attrs = vec![
+            "contracts::requires".to_owned(),
+            "contracts::ensures".to_owned(),
+        ];
+
+        let scan = scan_workspace(root, &cfg, None, None).expect("scan");
+
+        let ext_item = scan
+            .manifest
+            .items
+            .iter()
+            .find(|i| i.id.ends_with("::ext_fn"))
+            .expect("ext_fn item");
+        assert_eq!(ext_item.status, rattle_ir::ContractStatus::Contracted);
+        assert_eq!(ext_item.requires, vec!["x > 0"]);
+        assert_eq!(ext_item.ensures, vec!["ret >= x"]);
+        assert_eq!(ext_item.generics, vec!["T", "U"]);
+
+        let get_item = scan
+            .manifest
+            .items
+            .iter()
+            .find(|i| i.id.ends_with("::get"))
+            .expect("Map::get item");
+        assert_eq!(get_item.generics, vec!["K", "V"]);
+
+        assert!(
+            scan.diagnostics
+                .iter()
+                .any(|d| d.rule == "opaque_field_leak" && d.file == "src/a_secret.rs"),
+            "expected opaque_field_leak propagated to src/a_secret.rs: {:?}",
+            scan.diagnostics
+        );
+
+        let hidden = scan
+            .manifest
+            .items
+            .iter()
+            .find(|i| i.id.ends_with("::hidden_entry"))
+            .expect("hidden_entry");
+        assert!(hidden.opaque, "expected #[path] opaque propagation");
+
+        let spec_helper = scan
+            .manifest
+            .items
+            .iter()
+            .find(|i| i.id.ends_with("::uncontracted_spec_helper"))
+            .expect("spec helper");
+        assert_eq!(spec_helper.status, rattle_ir::ContractStatus::NotApplicable);
+        assert!(
+            !scan
+                .diagnostics
+                .iter()
+                .any(|d| d.item_id == spec_helper.id && d.rule == "missing_contract"),
+            "#[spec] out-of-line module should not require contracts"
+        );
     }
 }

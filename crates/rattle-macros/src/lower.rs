@@ -6,8 +6,8 @@ use syn::visit_mut::{self, VisitMut};
 use syn::{Attribute, Block, Expr, FnArg, ImplItem, Item, ItemFn, ReturnType, Stmt, Type};
 
 use crate::parse::{
-    Clause, OldExtractor, ParsedContracts, find_bare_ident, parse_clause, parse_contract_args,
-    parse_exempt_args,
+    find_bare_ident, parse_clause, parse_contract_args, parse_exempt_args, Clause, OldExtractor,
+    ParsedContracts,
 };
 
 fn rattle_attr_name(attr: &Attribute) -> Option<String> {
@@ -174,22 +174,22 @@ fn returns_self_kind(output: &ReturnType) -> ReturnSelfKind {
     if is_self_type(ty) {
         return ReturnSelfKind::Direct;
     }
-    if let Type::Path(tp) = &**ty
-        && let Some(last) = tp.path.segments.last()
-    {
-        if last.ident == "Option"
-            && let syn::PathArguments::AngleBracketed(ab) = &last.arguments
-            && let Some(syn::GenericArgument::Type(inner)) = ab.args.first()
-            && is_self_type(inner)
-        {
-            return ReturnSelfKind::Option;
-        }
-        if last.ident == "Result"
-            && let syn::PathArguments::AngleBracketed(ab) = &last.arguments
-            && let Some(syn::GenericArgument::Type(inner)) = ab.args.first()
-            && is_self_type(inner)
-        {
-            return ReturnSelfKind::Result;
+    if let Type::Path(tp) = &**ty {
+        if let Some(last) = tp.path.segments.last() {
+            let kind = if last.ident == "Option" {
+                ReturnSelfKind::Option
+            } else if last.ident == "Result" {
+                ReturnSelfKind::Result
+            } else {
+                return ReturnSelfKind::None;
+            };
+            if let syn::PathArguments::AngleBracketed(ab) = &last.arguments {
+                if let Some(syn::GenericArgument::Type(inner)) = ab.args.first() {
+                    if is_self_type(inner) {
+                        return kind;
+                    }
+                }
+            }
         }
     }
     ReturnSelfKind::None
@@ -205,6 +205,27 @@ enum ReturnSelfKind {
 
 fn is_self_type(ty: &Type) -> bool {
     matches!(ty, Type::Path(tp) if tp.qself.is_none() && tp.path.is_ident("Self"))
+}
+
+fn block_has_marker(block: &Block, marker_name: &str) -> bool {
+    block.stmts.iter().any(|stmt| match stmt {
+        Stmt::Item(Item::Const(c)) => c.ident == marker_name,
+        _ => false,
+    })
+}
+
+/// Injects a zero-cost, doc-hidden `const` HIR marker at the start of a function block.
+pub(crate) fn inject_hir_marker(block: &mut Block, marker_name: &str) {
+    if block_has_marker(block, marker_name) {
+        return;
+    }
+    let ident = syn::Ident::new(marker_name, Span::call_site());
+    let stmt: Stmt = syn::parse_quote! {
+        #[doc(hidden)]
+        #[allow(dead_code, clippy::items_after_statements)]
+        const #ident: () = ();
+    };
+    block.stmts.insert(0, stmt);
 }
 
 /// Lowers a function annotated with `#[contract]`, `#[requires]`, `#[ensures]`, or `#[invariant]`.
@@ -397,11 +418,15 @@ fn lower_fn_with_type_invariant(
         ReturnType::Type(_, ty) if returns_impl_trait(ty) => quote!(),
         ReturnType::Type(_, ty) => quote!(-> #ty),
     };
+    let ret_ty_annot = match &item_fn.sig.output {
+        ReturnType::Default => quote!(),
+        ReturnType::Type(_, ty) if returns_impl_trait(ty) => quote!(),
+        ReturnType::Type(_, ty) => quote!(: #ty),
+    };
 
     let body_call = if is_async {
         quote! {
-            #[allow(clippy::redundant_closure_call)]
-            let ret = (async || #ret_annot #original_block)().await;
+            let ret #ret_ty_annot = async { #original_block }.await;
         }
     } else {
         quote! {
@@ -410,7 +435,7 @@ fn lower_fn_with_type_invariant(
         }
     };
 
-    let new_block: Block = if !needs_old {
+    let mut new_block: Block = if !needs_old {
         syn::parse_quote!({
             if ::rattle_contracts::__core::CHECKS_ENABLED {
                 #(#entry_checks)*
@@ -449,6 +474,7 @@ fn lower_fn_with_type_invariant(
         })
     };
 
+    inject_hir_marker(&mut new_block, "__RATTLE_MARKER_CONTRACT");
     *item_fn.block = new_block;
 
     #[cfg(feature = "core-contracts")]
@@ -594,7 +620,7 @@ fn build_type_invariant_impl(
 }
 
 /// Validates `#[spec_fn]` signatures and bodies against basic impure constructs.
-pub fn validate_spec_fn(item_fn: ItemFn) -> syn::Result<TokenStream> {
+pub fn validate_spec_fn(mut item_fn: ItemFn) -> syn::Result<TokenStream> {
     if let Some(asyncness) = item_fn.sig.asyncness {
         return Err(syn::Error::new_spanned(
             asyncness,
@@ -630,6 +656,7 @@ pub fn validate_spec_fn(item_fn: ItemFn) -> syn::Result<TokenStream> {
             "`#[spec_fn]` cannot contain `unsafe` blocks",
         ));
     }
+    inject_hir_marker(&mut item_fn.block, "__RATTLE_MARKER_SPEC_FN");
     Ok(quote!(#item_fn))
 }
 
@@ -834,17 +861,16 @@ impl VisitMut for LoopControlRewriter {
                 return;
             }
         }
-        if let Expr::Break(b) = node
-            && b.label.is_none()
-            && self.depth == 0
-        {
-            // Visit any break value expression first (in case it contains nested loops).
-            visit_mut::visit_expr_break_mut(self, b);
-            b.label = Some(syn::Lifetime {
-                apostrophe: b.break_token.span(),
-                ident: self.outer_lifetime.ident.clone(),
-            });
-            return;
+        if let Expr::Break(b) = node {
+            if b.label.is_none() && self.depth == 0 {
+                // Visit any break value expression first (in case it contains nested loops).
+                visit_mut::visit_expr_break_mut(self, b);
+                b.label = Some(syn::Lifetime {
+                    apostrophe: b.break_token.span(),
+                    ident: self.outer_lifetime.ident.clone(),
+                });
+                return;
+            }
         }
         visit_mut::visit_expr_mut(self, node);
     }
