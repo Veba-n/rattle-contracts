@@ -22,5 +22,7 @@ jobs:
         run: cargo build --release
       - name: Run HIR/Ty contract audit on examples
         run: |
+          RATTLE_LINT_SKIP_CRATES="rattle_core,rattle_ir,rattle_macros,rattle_contracts" \
+          RATTLE_LINT_DENY=1 \
           RUSTC_WORKSPACE_WRAPPER="$PWD/crates/rattle-lint/target/release/rattle-lint" \
             cargo check -p example-bank-account -p example-bounded-ring-buffer

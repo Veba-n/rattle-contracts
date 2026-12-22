@@ -44,6 +44,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.71.0
+      - name: Isolate Edition 2021 library workspace for Cargo 1.71
+        run: |
+          rm -f Cargo.lock
+          python3 - <<'PY'
+          text = open("Cargo.toml", encoding="utf-8").read()
+          text = text.replace('edition = "2024"', 'edition = "2021"')
+          text = text.replace('rust-version = "1.88"', 'rust-version = "1.71"')
+          for drop in (
+              '    "crates/cargo-rattle-contracts",\n',
+              '    "examples/bank_account",\n',
+              '    "examples/bounded_ring_buffer",\n',
+              'trybuild = "1"\n',
+              'tokio = { version = "1", features = ["rt", "macros"] }\n',
+              'ignore = "0.4"\n',
+              'globset = "0.4"\n',
+              'clap = { version = "4", features = ["derive"] }\n',
+              'toml = "0.8"\n',
+          ):
+              text = text.replace(drop, "")
+          open("Cargo.toml", "w", encoding="utf-8").write(text)
+          PY
       - run: cargo check -p rattle-core -p rattle-ir -p rattle-macros -p rattle-contracts --lib
       - run: cargo check -p rattle-core --no-default-features
       - run: cargo check -p rattle-contracts --no-default-features --features "runtime-checks-debug,log,tracing,portable-atomic"

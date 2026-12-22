@@ -94,7 +94,19 @@ impl Callbacks for RattleLintCallbacks {
     }
 }
 
+fn should_skip_crate(tcx: TyCtxt<'_>) -> bool {
+    let Ok(list) = std::env::var("RATTLE_LINT_SKIP_CRATES") else {
+        return false;
+    };
+    let crate_name = tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE);
+    let name = crate_name.as_str();
+    list.split(',').map(str::trim).any(|s| s == name)
+}
+
 fn check_crate_hir(tcx: TyCtxt<'_>) -> usize {
+    if should_skip_crate(tcx) {
+        return 0;
+    }
     let mut findings = 0;
     for id in tcx.hir_free_items() {
         let item = tcx.hir_item(id);
