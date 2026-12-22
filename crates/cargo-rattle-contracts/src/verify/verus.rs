@@ -76,7 +76,9 @@ impl VerifierBackend for VerusBackend {
             return (ProofStatus::Skipped, harness.skip_reason.clone());
         };
         let mut cmd = build_verus_command(opts.resolved_verifier_bin());
-        cmd.arg(&opts.harness_path);
+        cmd.arg(
+            std::fs::canonicalize(&opts.harness_path).unwrap_or_else(|_| opts.harness_path.clone()),
+        );
         let Ok((stdout, stderr, exit_ok, timed_out)) =
             run_command_with_timeout(cmd, root, "Verus", opts.timeout_secs)
         else {
@@ -162,7 +164,9 @@ impl VerifierBackend for VerusBackend {
         }
 
         let mut cmd = build_verus_command(opts.resolved_verifier_bin());
-        cmd.arg(&opts.harness_path);
+        cmd.arg(
+            std::fs::canonicalize(&opts.harness_path).unwrap_or_else(|_| opts.harness_path.clone()),
+        );
         let (stdout, stderr, exit_ok, timed_out) =
             match run_command_with_timeout(cmd, root, "Verus", opts.timeout_secs) {
                 Ok(v) => v,
