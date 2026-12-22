@@ -320,6 +320,13 @@ pub fn parse_kani_output(
                     .rfind(|l| !l.is_empty())
             })
             .map(|l| l.chars().take(240).collect::<String>());
+        let tail: String = {
+            let all = format!("{stdout}\n{stderr}");
+            let flat = all.split_whitespace().collect::<Vec<_>>().join(" ");
+            let skip = flat.chars().count().saturating_sub(500);
+            flat.chars().skip(skip).collect()
+        };
+        let hint = hint.map(|h| format!("{h} | tail: {tail}"));
         match hint {
             Some(line) => {
                 format!("Kani exited with non-zero status without clean proof summary: {line}")
