@@ -234,6 +234,7 @@ pub fn parse_verus_output(
     let mut failing_items: BTreeSet<String> = BTreeSet::new();
     let mut in_error_block = false;
     let mut has_error_diag = false;
+    let mut has_proof_failure_diag = false;
 
     for raw_line in stdout.lines().chain(stderr.lines()) {
         let line = raw_line.trim();
@@ -242,14 +243,17 @@ pub fn parse_verus_output(
             continue;
         }
         let lower = line.to_ascii_lowercase();
-        if line.starts_with("error:")
-            || line.starts_with("error[")
-            || lower.contains("postcondition not satisfied")
+        if line.starts_with("error:") || line.starts_with("error[") {
+            in_error_block = true;
+            has_error_diag = true;
+        }
+        if lower.contains("postcondition not satisfied")
             || lower.contains("precondition not satisfied")
             || lower.contains("assertion failed")
         {
             in_error_block = true;
             has_error_diag = true;
+            has_proof_failure_diag = true;
         }
 
         if in_error_block {
@@ -263,7 +267,28 @@ pub fn parse_verus_output(
     }
 
     let mut out = BTreeMap::new();
-    let has_errors = summary.is_some_and(|(_, e)| e > 0) || has_error_diag;
+    let tail: String = {
+        let flat = combined.split_whitespace().collect::<Vec<_>>().join(" ");
+        let skip = flat.chars().count().saturating_sub(500);
+        flat.chars().skip(skip).collect()
+    };
+    let has_errors = summary.is_some_and(|(_, e)| e > 0) || has_proof_failure_diag;
+
+    // Plain compiler/environment errors (missing vstd, toolchain, syntax) are NOT counterexamples.
+    if !has_errors && has_error_diag {
+        for item in items {
+            out.insert(
+                item.id.clone(),
+                (
+                    ProofStatus::Inconclusive,
+                    Some(format!(
+                        "Verus compile/environment error (not a proof failure): {tail}"
+                    )),
+                ),
+            );
+        }
+        return out;
+    }
 
     if has_errors {
         for item in items {
