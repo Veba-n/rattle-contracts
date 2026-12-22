@@ -4,16 +4,17 @@ pub mod kani;
 pub mod verus;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rattle_ir::{
     BoundaryMap, ContractItem, ContractManifest, ContractStatus, ItemKind, ProofInfo, ProofStatus,
-    build_boundary_map, fnv1a_hex, validate_schema_version,
+    build_boundary_map, validate_schema_version,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::codegen::{
     GeneratedHarness, GeneratedSuite, collect_invariant_types, strip_owner_generics,
@@ -74,14 +75,8 @@ impl ProofCache {
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("failed serializing proof cache: {e}"))?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
-        }
-        std::fs::write(path, format!("{json}\n"))
-            .map_err(|e| format!("failed writing proof cache {}: {e}", path.display()))
+        let content = format!("{json}\n");
+        atomic_write_no_symlink(path, content.as_bytes(), "proof cache")
     }
 }
 
@@ -93,6 +88,7 @@ pub struct VerifyOptions {
     pub manifest_out: Option<PathBuf>,
     pub unwind: Option<u32>,
     pub timeout_secs: u64,
+    pub jobs: usize,
     pub no_cache: bool,
     pub require_proved: bool,
     pub allow_bounded: bool,
@@ -173,14 +169,144 @@ pub(crate) fn sanitize_item_harness_name(item_id: &str) -> String {
     out
 }
 
-pub(crate) fn write_harness_file(path: &Path, code: &str) -> Result<(), String> {
+/// Confines `path` within `root`, rejecting `..` traversal, symlink target leaves, and symlink escapes.
+pub fn confine_path_to_root(root: &Path, path: &Path) -> Result<PathBuf, String> {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!(
+            "path `{}` escapes root via parent traversal (`..`)",
+            path.display()
+        ));
+    }
+    let canon_root = std::fs::canonicalize(root)
+        .map_err(|e| format!("failed canonicalizing root `{}`: {e}", root.display()))?;
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        canon_root.join(path)
+    };
+    if let Ok(meta) = std::fs::symlink_metadata(&candidate)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!("refusing symlink target `{}`", candidate.display()));
+    }
+    let mut curr = candidate.as_path();
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    loop {
+        if curr.exists() {
+            break;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(curr)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!("refusing symlink ancestor `{}`", curr.display()));
+        }
+        let Some(name) = curr.file_name() else {
+            return Err(format!(
+                "path `{}` has no existing ancestor under `{}`",
+                path.display(),
+                root.display()
+            ));
+        };
+        tail.push(name);
+        let Some(parent) = curr.parent() else {
+            return Err(format!(
+                "path `{}` has no existing ancestor under `{}`",
+                path.display(),
+                root.display()
+            ));
+        };
+        curr = parent;
+    }
+    let canon_ancestor = std::fs::canonicalize(curr)
+        .map_err(|e| format!("failed canonicalizing `{}`: {e}", curr.display()))?;
+    if !canon_ancestor.starts_with(&canon_root) {
+        return Err(format!(
+            "path `{}` escapes workspace root `{}`",
+            path.display(),
+            canon_root.display()
+        ));
+    }
+    let mut resolved = canon_ancestor;
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
+fn atomic_write_no_symlink(path: &Path, bytes: &[u8], label: &str) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "refusing to write {label} to symlink `{}`",
+            path.display()
+        ));
+    }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
     }
-    std::fs::write(path, code).map_err(|e| format!("failed writing {}: {e}", path.display()))
+    let pid = std::process::id();
+    let tid: String = format!("{:?}", std::thread::current().id())
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp-{pid}-{tid}"));
+    let _ = std::fs::remove_file(&tmp_path);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| format!("failed creating temp {label} {}: {e}", tmp_path.display()))?;
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed writing {label} {}: {e}", path.display()));
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed renaming {label} {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn write_harness_file(path: &Path, code: &str) -> Result<(), String> {
+    atomic_write_no_symlink(path, code.as_bytes(), "harness file")
+}
+
+pub(crate) fn write_harness_file_confined(
+    root: &Path,
+    path: &Path,
+    code: &str,
+) -> Result<(), String> {
+    let confined = confine_path_to_root(root, path)?;
+    atomic_write_no_symlink(&confined, code.as_bytes(), "harness file")
+}
+
+fn sha256_hex(input: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(input);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn build_call_adjacency(boundary: &BoundaryMap) -> BTreeMap<&str, Vec<&str>> {
+    let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for edge in &boundary.edges {
+        if edge.callee_resolved {
+            adj.entry(edge.caller.as_str())
+                .or_default()
+                .push(edge.callee.as_str());
+        }
+    }
+    adj
 }
 
 fn push_len_prefixed(buf: &mut String, val: &str) {
@@ -201,10 +327,13 @@ pub struct CacheKeyParams<'a> {
     pub item: &'a ContractItem,
     pub items_by_id: &'a BTreeMap<&'a str, &'a ContractItem>,
     pub boundary: &'a BoundaryMap,
+    pub adjacency: Option<&'a BTreeMap<&'a str, Vec<&'a str>>>,
     pub ctor_item_id: Option<&'a str>,
     pub owner_invariants: &'a [String],
     pub backend: &'a str,
     pub backend_version: Option<&'a str>,
+    pub cargo_lock_hash: Option<&'a str>,
+    pub rustc_version: Option<&'a str>,
     pub arbitrary: bool,
     pub type_bindings: &'a BTreeMap<String, String>,
     pub unwind: Option<u32>,
@@ -227,17 +356,16 @@ pub fn compute_proof_cache_key(params: &CacheKeyParams<'_>) -> String {
         "owner_invariants",
         params.owner_invariants,
     );
-    let contract_hash = fnv1a_hex(&contract_buf);
+    let contract_hash = sha256_hex(contract_buf.as_bytes());
 
     // 2) impl_hash: item.body_hash + transitive callee body_hashes (cycle-guarded) + ctor
-    let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for edge in &params.boundary.edges {
-        if edge.callee_resolved {
-            adj.entry(edge.caller.as_str())
-                .or_default()
-                .push(edge.callee.as_str());
-        }
-    }
+    let owned_adj;
+    let adj: &BTreeMap<&str, Vec<&str>> = if let Some(a) = params.adjacency {
+        a
+    } else {
+        owned_adj = build_call_adjacency(params.boundary);
+        &owned_adj
+    };
 
     let mut visited: BTreeSet<&str> = BTreeSet::new();
     let mut queue: VecDeque<&str> = VecDeque::new();
@@ -278,12 +406,14 @@ pub fn compute_proof_cache_key(params: &CacheKeyParams<'_>) -> String {
         push_len_prefixed(&mut impl_buf, callee_id);
         push_len_prefixed(&mut impl_buf, body_hash);
     }
-    let impl_hash = fnv1a_hex(&impl_buf);
+    let impl_hash = sha256_hex(impl_buf.as_bytes());
 
-    // 3) opts_hash: backend, backend_version, arbitrary, type_bindings, unwind, include_private, invariant_checked
+    // 3) opts_hash: backend, backend_version, toolchain, arbitrary, type_bindings, unwind, include_private, invariant_checked
     let mut opts_buf = String::new();
     push_len_prefixed(&mut opts_buf, params.backend);
     push_len_prefixed(&mut opts_buf, params.backend_version.unwrap_or("<unknown>"));
+    push_len_prefixed(&mut opts_buf, params.cargo_lock_hash.unwrap_or("<none>"));
+    push_len_prefixed(&mut opts_buf, params.rustc_version.unwrap_or("<unknown>"));
     opts_buf.push_str(if params.arbitrary { "arb=1|" } else { "arb=0|" });
     opts_buf.push_str(if params.include_private {
         "priv=1|"
@@ -303,9 +433,12 @@ pub fn compute_proof_cache_key(params: &CacheKeyParams<'_>) -> String {
         push_len_prefixed(&mut opts_buf, k);
         push_len_prefixed(&mut opts_buf, v);
     }
-    let opts_hash = fnv1a_hex(&opts_buf);
+    let opts_hash = sha256_hex(opts_buf.as_bytes());
 
-    fnv1a_hex(&format!("{contract_hash}:{impl_hash}:{opts_hash}"))
+    format!(
+        "sha256:{}",
+        sha256_hex(format!("{contract_hash}:{impl_hash}:{opts_hash}").as_bytes())
+    )
 }
 
 pub(crate) fn has_word(line: &str, word: &str) -> bool {
@@ -371,12 +504,73 @@ pub(crate) fn probe_command_version(
     })
 }
 
+/// Environment variables preserved when spawning verifier subprocesses.
+/// Includes the 4 exact integration-test mock shim variables (`MOCK_BACKEND`,
+/// `MOCK_MODE`, `MOCK_KANI_MODE`, `MOCK_KANI_LOG`) rather than a wildcard `MOCK_*`.
+const VERIFIER_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "TERM",
+    "LANG",
+    "LC_ALL",
+    "RUSTC",
+    "CARGO",
+    "USER",
+    "LOGNAME",
+    "FLUX_HOME",
+    "WHY3_HOME",
+    "Z3_PATH",
+    "SYSTEMROOT",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "PROGRAMFILES",
+    "NUMBER_OF_PROCESSORS",
+    "MOCK_BACKEND",
+    "MOCK_MODE",
+    "MOCK_KANI_MODE",
+    "MOCK_KANI_LOG",
+];
+
+fn kill_process_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        let _ = Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 pub(crate) fn run_command_with_timeout(
     mut cmd: Command,
     root: &Path,
     label: &str,
     timeout_secs: u64,
 ) -> Result<(String, String, bool, bool), String> {
+    let preserved_env: Vec<(&str, std::ffi::OsString)> = VERIFIER_ENV_ALLOWLIST
+        .iter()
+        .filter_map(|&k| std::env::var_os(k).map(|v| (k, v)))
+        .collect();
+    cmd.env_clear();
+    for (k, v) in preserved_env {
+        cmd.env(k, v);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
     cmd.current_dir(root)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -395,21 +589,25 @@ pub(crate) fn run_command_with_timeout(
     let start = Instant::now();
     let limit = Duration::from_secs(timeout_secs);
     let mut timed_out = false;
+    let mut poll_ms = 10u64;
     let exit_ok = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status.success(),
             Ok(None) => {
                 if start.elapsed() >= limit {
                     timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_process_tree(&mut child);
                     break false;
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(poll_ms));
+                poll_ms = match poll_ms {
+                    10 => 20,
+                    20 => 50,
+                    _ => 100,
+                };
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_process_tree(&mut child);
                 return Err(format!("failed waiting on {label}: {e}"));
             }
         }
@@ -600,8 +798,194 @@ pub(crate) fn contains_ident_pattern(haystack: &str, pattern: &str) -> bool {
     false
 }
 
-/// Audits Rust/verifier source for proof escape hatches and vacuous `ensures(true)` tautologies.
-/// Strips comments and string/char literals first to avoid false positives.
+fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    for (offset, &b) in bytes[open_idx..].iter().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(open_idx + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn has_cfg_attr_escape(norm: &str) -> bool {
+    let needle = "#[cfg_attr(";
+    let mut idx = 0usize;
+    while let Some(rel) = norm[idx..].find(needle) {
+        let open_paren = idx + rel + needle.len() - 1;
+        if let Some(close_paren) = find_matching_paren(norm, open_paren) {
+            let inner = &norm[open_paren + 1..close_paren];
+            if contains_ident_pattern(inner, "trusted")
+                || contains_ident_pattern(inner, "external_body")
+                || contains_ident_pattern(inner, "admit")
+            {
+                return true;
+            }
+            idx = close_paren + 1;
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+fn is_trivial_eq_expr(expr: &str) -> bool {
+    let trimmed = expr.trim();
+    let Some((lhs, rhs)) = trimmed.split_once("==") else {
+        return false;
+    };
+    if rhs.contains("==") {
+        return false;
+    }
+    let l = lhs.trim();
+    let r = rhs.trim();
+    !l.is_empty() && l == r
+}
+
+fn has_vacuous_ensures_eq(norm: &str) -> Option<String> {
+    let bytes = norm.as_bytes();
+    let needle = "ensures(";
+    let mut idx = 0usize;
+    while let Some(rel) = norm[idx..].find(needle) {
+        let start = idx + rel;
+        let left_ok =
+            start == 0 || (!bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_');
+        let open_paren = start + needle.len() - 1;
+        if left_ok && let Some(close_paren) = find_matching_paren(norm, open_paren) {
+            let inner = &norm[open_paren + 1..close_paren];
+            if is_trivial_eq_expr(inner) {
+                return Some(format!("ensures({})", inner.trim()));
+            }
+            idx = close_paren + 1;
+        } else {
+            idx = start + 1;
+        }
+    }
+    None
+}
+
+fn push_unique(findings: &mut Vec<String>, item: impl Into<String>) {
+    let s = item.into();
+    if !findings.contains(&s) {
+        findings.push(s);
+    }
+}
+
+struct EscapeAstVisitor<'a> {
+    backend: &'a str,
+    findings: &'a mut Vec<String>,
+}
+
+impl EscapeAstVisitor<'_> {
+    fn check_macro(&mut self, mac: &syn::Macro) {
+        if mac
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "include")
+        {
+            push_unique(self.findings, "include!(");
+        }
+    }
+}
+
+impl<'ast> syn::visit::Visit<'ast> for EscapeAstVisitor<'_> {
+    fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
+        if attr.path().is_ident("doc") {
+            return;
+        }
+        let path_str: String = attr
+            .path()
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect::<Vec<_>>()
+            .join("::");
+
+        match (self.backend, path_str.as_str()) {
+            ("creusot", "trusted") | ("flux", "trusted") => {
+                push_unique(self.findings, "#[trusted]");
+            }
+            ("creusot", "creusot_contracts::trusted") => {
+                push_unique(self.findings, "#[creusot_contracts::trusted]");
+            }
+            ("flux", "flux_rs::trusted") => {
+                push_unique(self.findings, "#[flux_rs::trusted]");
+            }
+            ("verus", "verifier::admit") => {
+                push_unique(self.findings, "#[verifier::admit]");
+            }
+            ("verus", "verifier::external_body") => {
+                push_unique(self.findings, "#[verifier::external_body]");
+            }
+            ("verus", "verifier::trusted") => {
+                push_unique(self.findings, "#[verifier::trusted]");
+            }
+            ("verus", "verifier") => {
+                if let syn::Meta::List(list) = &attr.meta {
+                    let norm_args = normalize_tokens(&list.tokens.to_string());
+                    if contains_ident_pattern(&norm_args, "external_body") {
+                        push_unique(self.findings, "#[verifier(external_body)]");
+                    }
+                    if contains_ident_pattern(&norm_args, "trusted") {
+                        push_unique(self.findings, "#[verifier(trusted)]");
+                    }
+                    if contains_ident_pattern(&norm_args, "admit") {
+                        push_unique(self.findings, "#[verifier(admit)]");
+                    }
+                }
+            }
+            (_, "cfg_attr") => {
+                if let syn::Meta::List(list) = &attr.meta {
+                    let raw = list.tokens.to_string();
+                    if let Some((_, rest)) = raw.split_once(',') {
+                        let norm_rest = normalize_tokens(rest);
+                        if contains_ident_pattern(&norm_rest, "trusted")
+                            || contains_ident_pattern(&norm_rest, "external_body")
+                            || contains_ident_pattern(&norm_rest, "admit")
+                        {
+                            push_unique(self.findings, "#[cfg_attr(...,trusted)]");
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        syn::visit::visit_attribute(self, attr);
+    }
+
+    fn visit_item_macro(&mut self, item_macro: &'ast syn::ItemMacro) {
+        if item_macro.mac.path.is_ident("macro_rules") {
+            let norm_mac = normalize_tokens(&item_macro.mac.tokens.to_string());
+            if contains_ident_pattern(&norm_mac, "admit")
+                || contains_ident_pattern(&norm_mac, "external_body")
+                || contains_ident_pattern(&norm_mac, "trusted")
+                || contains_ident_pattern(&norm_mac, "assume(false)")
+            {
+                push_unique(self.findings, "macro_rules! proof escape");
+            }
+        }
+        self.check_macro(&item_macro.mac);
+        syn::visit::visit_item_macro(self, item_macro);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        self.check_macro(mac);
+        syn::visit::visit_macro(self, mac);
+    }
+}
+
+/// Audits Rust/verifier source for proof escape hatches and vacuous `ensures(true)` / `lhs==lhs` tautologies.
+/// Strips comments and string/char literals first, then runs a fail-closed `syn::parse_file` AST pass.
 #[must_use]
 pub fn audit_no_proof_escapes(source: &str, backend: &str) -> Vec<String> {
     let stripped = strip_comments_and_literals(source);
@@ -611,83 +995,152 @@ pub fn audit_no_proof_escapes(source: &str, backend: &str) -> Vec<String> {
     match backend {
         "creusot" => {
             if norm.contains("#[trusted]") {
-                findings.push("#[trusted]".to_owned());
+                push_unique(&mut findings, "#[trusted]");
             }
             if norm.contains("#[creusot_contracts::trusted]")
                 || norm.contains("#[::creusot_contracts::trusted]")
             {
-                findings.push("#[creusot_contracts::trusted]".to_owned());
+                push_unique(&mut findings, "#[creusot_contracts::trusted]");
             }
             if contains_ident_pattern(&norm, "proof_assert!(false)") {
-                findings.push("proof_assert!(false)".to_owned());
+                push_unique(&mut findings, "proof_assert!(false)");
             }
         }
         "flux" => {
             if norm.contains("#[flux_rs::trusted]") || norm.contains("#[::flux_rs::trusted]") {
-                findings.push("#[flux_rs::trusted]".to_owned());
+                push_unique(&mut findings, "#[flux_rs::trusted]");
             }
             if norm.contains("#[trusted]") {
-                findings.push("#[trusted]".to_owned());
+                push_unique(&mut findings, "#[trusted]");
             }
             if contains_ident_pattern(&norm, "assume(false)") {
-                findings.push("assume(false)".to_owned());
+                push_unique(&mut findings, "assume(false)");
             }
         }
         "verus" => {
             if contains_ident_pattern(&norm, "admit(") {
-                findings.push("admit(".to_owned());
+                push_unique(&mut findings, "admit(");
             }
             if contains_ident_pattern(&norm, "assume(false)") {
-                findings.push("assume(false)".to_owned());
+                push_unique(&mut findings, "assume(false)");
             }
             if norm.contains("#[verifier::admit]") {
-                findings.push("#[verifier::admit]".to_owned());
+                push_unique(&mut findings, "#[verifier::admit]");
             }
             if norm.contains("#[verifier::external_body]") {
-                findings.push("#[verifier::external_body]".to_owned());
+                push_unique(&mut findings, "#[verifier::external_body]");
+            }
+            if norm.contains("#[::verifier::external_body]") {
+                push_unique(&mut findings, "#[::verifier::external_body]");
+            }
+            if norm.contains("#[verifier(external_body)]") {
+                push_unique(&mut findings, "#[verifier(external_body)]");
+            }
+            if norm.contains("#[verifier::trusted]") {
+                push_unique(&mut findings, "#[verifier::trusted]");
+            }
+            if norm.contains("#[::verifier::trusted]") {
+                push_unique(&mut findings, "#[::verifier::trusted]");
             }
         }
         "kani" if contains_ident_pattern(&norm, "kani::assume(false)") => {
-            findings.push("kani::assume(false)".to_owned());
+            push_unique(&mut findings, "kani::assume(false)");
         }
         _ => {}
     }
 
-    if matches!(backend, "creusot" | "flux" | "verus")
-        && contains_ident_pattern(&norm, "ensures(true)")
-    {
-        findings.push("ensures(true)".to_owned());
+    if has_cfg_attr_escape(&norm) {
+        push_unique(&mut findings, "#[cfg_attr(...,trusted)]");
+    }
+    if contains_ident_pattern(&norm, "include!(") {
+        push_unique(&mut findings, "include!(");
+    }
+
+    if matches!(backend, "creusot" | "flux" | "verus") {
+        if contains_ident_pattern(&norm, "ensures(true)") {
+            push_unique(&mut findings, "ensures(true)");
+        }
+        if let Some(vacuous) = has_vacuous_ensures_eq(&norm) {
+            push_unique(&mut findings, vacuous);
+        }
+    }
+
+    match syn::parse_file(source) {
+        Ok(file) => {
+            let mut visitor = EscapeAstVisitor {
+                backend,
+                findings: &mut findings,
+            };
+            syn::visit::visit_file(&mut visitor, &file);
+        }
+        Err(_) => {
+            push_unique(&mut findings, "unparseable source (fail-closed)");
+        }
     }
 
     findings
 }
 
-/// Scans unique source files referenced by the given items for proof escape hatches.
-/// Returns `file -> Vec<finding>` for any file with non-empty findings or unreadable source.
-pub(crate) fn scan_item_files_for_escapes(
+const MAX_SRC_AUDIT_FILES: usize = 2000;
+
+/// Walks `root/src/**/*.rs` (bounded max 2000 files, max 16MB/file, skips symlinks/target/tests)
+/// and audits each file for proof escape hatches.
+pub(crate) fn scan_crate_src_for_escapes(
     root: &Path,
-    items: &[&ContractItem],
     backend: &str,
 ) -> BTreeMap<String, Vec<String>> {
-    let mut files: BTreeSet<&str> = BTreeSet::new();
-    for item in items {
-        files.insert(item.file.as_str());
-    }
     let mut flagged = BTreeMap::new();
-    for file in files {
-        let full_path = root.join(file);
-        match read_to_string_bounded(&full_path, MAX_SOURCE_BYTES) {
-            Ok(src) => {
-                let findings = audit_no_proof_escapes(&src, backend);
-                if !findings.is_empty() {
-                    flagged.insert(file.to_owned(), findings);
-                }
+    let src_dir = root.join("src");
+    let Ok(src_meta) = std::fs::symlink_metadata(&src_dir) else {
+        return flagged;
+    };
+    if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
+        return flagged;
+    }
+
+    let mut stack = vec![src_dir];
+    let mut seen_files = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
             }
-            Err(e) => {
-                flagged.insert(
-                    file.to_owned(),
-                    vec![format!("failed reading source for escape audit ({e})")],
-                );
+            let path = entry.path();
+            if ft.is_dir() {
+                if matches!(entry.file_name().to_str(), Some("target" | "tests")) {
+                    continue;
+                }
+                stack.push(path);
+            } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                seen_files += 1;
+                if seen_files > MAX_SRC_AUDIT_FILES {
+                    return flagged;
+                }
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                match read_to_string_bounded(&path, MAX_SOURCE_BYTES) {
+                    Ok(src) => {
+                        let findings = audit_no_proof_escapes(&src, backend);
+                        if !findings.is_empty() {
+                            flagged.insert(rel, findings);
+                        }
+                    }
+                    Err(e) => {
+                        flagged.insert(
+                            rel,
+                            vec![format!("failed reading source for escape audit ({e})")],
+                        );
+                    }
+                }
             }
         }
     }
@@ -728,6 +1181,18 @@ pub fn run_verify(
     let suite = backend.prepare(root, &scan.manifest, opts)?;
 
     let boundary = build_boundary_map(&scan.manifest);
+    let adjacency = build_call_adjacency(&boundary);
+    let cargo_lock_hash = read_to_string_bounded(&root.join("Cargo.lock"), MAX_SOURCE_BYTES)
+        .ok()
+        .map(|s| sha256_hex(s.as_bytes()));
+    let rustc_version = probe_command_version(
+        Command::new("rustc"),
+        root,
+        "rustc",
+        "rustc",
+        "install Rust toolchain",
+    )
+    .ok();
     let invariant_types = collect_invariant_types(&scan.manifest);
     let mut owner_invariants_by_type: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for item in &scan.manifest.items {
@@ -799,10 +1264,13 @@ pub fn run_verify(
                 item,
                 items_by_id: &items_by_id,
                 boundary: &boundary,
+                adjacency: Some(&adjacency),
                 ctor_item_id: gen_entry.ctor_item_id.as_deref(),
                 owner_invariants,
                 backend: &opts.backend,
                 backend_version: Some(&backend_version),
+                cargo_lock_hash: cargo_lock_hash.as_deref(),
+                rustc_version: rustc_version.as_deref(),
                 arbitrary: opts.arbitrary,
                 type_bindings: &opts.type_bindings,
                 unwind: opts.unwind,
@@ -1074,16 +1542,20 @@ mod tests {
             item: &manifest1.items[0],
             items_by_id: &map1,
             boundary: &boundary1,
+            adjacency: None,
             ctor_item_id: None,
             owner_invariants: &[],
             backend: "kani",
             backend_version: Some("0.58.0"),
+            cargo_lock_hash: Some("lock_v1"),
+            rustc_version: Some("rustc 1.88.0"),
             arbitrary: false,
             type_bindings: &bindings,
             unwind: None,
             include_private: false,
             invariant_checked: false,
         });
+        assert!(k1.starts_with("sha256:"));
 
         let b_changed = mk_item("src::lib::b", "hash_b_2", vec!["src::lib::a"]);
         let manifest2 = ContractManifest::new(".", vec![a, b_changed], 0, 0);
@@ -1095,10 +1567,13 @@ mod tests {
             item: &manifest2.items[0],
             items_by_id: &map2,
             boundary: &boundary2,
+            adjacency: None,
             ctor_item_id: None,
             owner_invariants: &[],
             backend: "kani",
             backend_version: Some("0.58.0"),
+            cargo_lock_hash: Some("lock_v1"),
+            rustc_version: Some("rustc 1.88.0"),
             arbitrary: false,
             type_bindings: &bindings,
             unwind: None,
@@ -1106,6 +1581,44 @@ mod tests {
             invariant_checked: false,
         });
         assert_ne!(k1, k2);
+
+        let k_lock = compute_proof_cache_key(&CacheKeyParams {
+            item: &manifest1.items[0],
+            items_by_id: &map1,
+            boundary: &boundary1,
+            adjacency: None,
+            ctor_item_id: None,
+            owner_invariants: &[],
+            backend: "kani",
+            backend_version: Some("0.58.0"),
+            cargo_lock_hash: Some("lock_v2"),
+            rustc_version: Some("rustc 1.88.0"),
+            arbitrary: false,
+            type_bindings: &bindings,
+            unwind: None,
+            include_private: false,
+            invariant_checked: false,
+        });
+        assert_ne!(k1, k_lock);
+
+        let k_rustc = compute_proof_cache_key(&CacheKeyParams {
+            item: &manifest1.items[0],
+            items_by_id: &map1,
+            boundary: &boundary1,
+            adjacency: None,
+            ctor_item_id: None,
+            owner_invariants: &[],
+            backend: "kani",
+            backend_version: Some("0.58.0"),
+            cargo_lock_hash: Some("lock_v1"),
+            rustc_version: Some("rustc 1.89.0"),
+            arbitrary: false,
+            type_bindings: &bindings,
+            unwind: None,
+            include_private: false,
+            invariant_checked: false,
+        });
+        assert_ne!(k1, k_rustc);
     }
 
     #[test]
@@ -1125,7 +1638,7 @@ mod tests {
             /// Docs mentioning #[trusted], admit(), assume(false), ensures(true)
             /* Block comment /* nested #[verifier::external_body] */ */
             pub fn ok<'a>(x: &'a i32) -> i32 {
-                let s = "admit() #[flux_rs::trusted] ensures(true)";
+                let s = "admit() #[flux_rs::trusted] ensures(true) include!(\"x\")";
                 let c = 'x';
                 *x
             }
@@ -1144,7 +1657,7 @@ mod tests {
             vec!["#[creusot_contracts::trusted]"]
         );
         assert_eq!(
-            audit_no_proof_escapes("proof_assert!(false);", "creusot"),
+            audit_no_proof_escapes("fn f() { proof_assert!(false); }", "creusot"),
             vec!["proof_assert!(false)"]
         );
         assert_eq!(
@@ -1152,20 +1665,97 @@ mod tests {
             vec!["#[flux_rs::trusted]"]
         );
         assert_eq!(
-            audit_no_proof_escapes("assume(false);", "flux"),
+            audit_no_proof_escapes("fn f() { assume(false); }", "flux"),
             vec!["assume(false)"]
         );
         assert_eq!(
-            audit_no_proof_escapes("admit();\n#[verifier::external_body]", "verus"),
+            audit_no_proof_escapes("#[verifier::external_body]\nfn f() { admit(); }", "verus"),
             vec!["admit(", "#[verifier::external_body]"]
         );
         assert_eq!(
-            audit_no_proof_escapes("kani::assume(false);", "kani"),
+            audit_no_proof_escapes("#[::verifier::external_body]\nfn f() {}", "verus"),
+            vec!["#[::verifier::external_body]", "#[verifier::external_body]"]
+        );
+        assert_eq!(
+            audit_no_proof_escapes("#[verifier(external_body)]\nfn f() {}", "verus"),
+            vec!["#[verifier(external_body)]"]
+        );
+        assert_eq!(
+            audit_no_proof_escapes("#[::verifier::trusted]\nfn f() {}", "verus"),
+            vec!["#[::verifier::trusted]", "#[verifier::trusted]"]
+        );
+        assert_eq!(
+            audit_no_proof_escapes("#[cfg_attr(all(), trusted)]\nfn f() {}", "creusot"),
+            vec!["#[cfg_attr(...,trusted)]"]
+        );
+        assert_eq!(
+            audit_no_proof_escapes("fn f() { kani::assume(false); }", "kani"),
             vec!["kani::assume(false)"]
         );
         assert_eq!(
             audit_no_proof_escapes("#[ensures(true)]\nfn f() {}", "creusot"),
             vec!["ensures(true)"]
         );
+        assert_eq!(
+            audit_no_proof_escapes("#[ensures(1 == 1)]\nfn f() {}", "creusot"),
+            vec!["ensures(1 == 1)"]
+        );
+        assert_eq!(
+            audit_no_proof_escapes("#[ensures(x == x)]\nfn f(x: i32) {}", "flux"),
+            vec!["ensures(x == x)"]
+        );
+        assert_eq!(
+            audit_no_proof_escapes("include!(\"evil.rs\");", "kani"),
+            vec!["include!("]
+        );
+        assert_eq!(
+            audit_no_proof_escapes("macro_rules! sneaky { () => { admit(); }; }", "kani"),
+            vec!["macro_rules! proof escape"]
+        );
+        assert_eq!(
+            audit_no_proof_escapes("fn broken( {", "creusot"),
+            vec!["unparseable source (fail-closed)"]
+        );
+    }
+
+    #[test]
+    fn confine_path_rejects_parent_traversal_and_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let ok = confine_path_to_root(root, Path::new("target/rattle/harness.rs"));
+        assert!(ok.is_ok());
+
+        let err = confine_path_to_root(root, Path::new("../escape.rs"));
+        assert!(err.is_err());
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().expect("outside");
+            let outside_file = outside.path().join("secret.rs");
+            std::fs::write(&outside_file, "// secret").expect("write");
+            let link_file = root.join("link.rs");
+            std::os::unix::fs::symlink(&outside_file, &link_file).expect("symlink");
+            assert!(confine_path_to_root(root, Path::new("link.rs")).is_err());
+            assert!(write_harness_file(&link_file, "fn f() {}").is_err());
+
+            let link_dir = root.join("linked_dir");
+            std::os::unix::fs::symlink(outside.path(), &link_dir).expect("symlink dir");
+            assert!(confine_path_to_root(root, Path::new("linked_dir/new.rs")).is_err());
+        }
+    }
+
+    #[test]
+    fn scan_crate_src_for_escapes_walks_src_and_skips_tests() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+        std::fs::create_dir_all(root.join("tests")).expect("mkdir tests");
+        std::fs::write(root.join("src/lib.rs"), "#[trusted]\npub fn f() {}\n").expect("write src");
+        std::fs::write(root.join("tests/t.rs"), "#[trusted]\npub fn t() {}\n")
+            .expect("write tests");
+
+        let flagged = scan_crate_src_for_escapes(root, "creusot");
+        assert!(flagged.contains_key("src/lib.rs"));
+        assert!(!flagged.contains_key("tests/t.rs"));
     }
 }

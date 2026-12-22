@@ -29,6 +29,7 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 quote.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 syn.workspace = true
 toml.workspace = true
 

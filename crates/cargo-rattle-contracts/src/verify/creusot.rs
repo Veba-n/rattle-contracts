@@ -8,7 +8,7 @@ use crate::codegen::{GeneratedHarness, GeneratedSuite};
 
 use super::{
     VerifierBackend, VerifyOptions, has_word, probe_command_version, run_command_with_timeout,
-    sanitize_item_harness_name, scan_item_files_for_escapes,
+    sanitize_item_harness_name, scan_crate_src_for_escapes,
 };
 
 const CREUSOT_INSTALL_HINT: &str =
@@ -153,32 +153,24 @@ impl VerifierBackend for CreusotBackend {
             return Some(Ok(BTreeMap::new()));
         }
 
-        let escape_findings = scan_item_files_for_escapes(root, &eligible_items, "creusot");
-        let clean_items: Vec<&ContractItem> = eligible_items
-            .iter()
-            .copied()
-            .filter(|i| !escape_findings.contains_key(&i.file))
-            .collect();
-
+        let escape_findings = scan_crate_src_for_escapes(root, "creusot");
         let mut results: BTreeMap<String, (ProofStatus, Option<String>)> = BTreeMap::new();
 
-        for item in &eligible_items {
-            if let Some(findings) = escape_findings.get(&item.file) {
+        if !escape_findings.is_empty() {
+            let summary: Vec<String> = escape_findings
+                .iter()
+                .map(|(file, findings)| format!("{file}: {}", findings.join(", ")))
+                .collect();
+            let detail = format!(
+                "proof escape detected in crate src/: {}",
+                summary.join("; ")
+            );
+            for item in &eligible_items {
                 results.insert(
                     item.id.clone(),
-                    (
-                        ProofStatus::Inconclusive,
-                        Some(format!(
-                            "proof escape detected in {}: {}",
-                            item.file,
-                            findings.join(", ")
-                        )),
-                    ),
+                    (ProofStatus::Inconclusive, Some(detail.clone())),
                 );
             }
-        }
-
-        if clean_items.is_empty() {
             return Some(Ok(results));
         }
 
@@ -191,7 +183,7 @@ impl VerifierBackend for CreusotBackend {
             };
 
         if timed_out {
-            for item in clean_items {
+            for item in eligible_items {
                 results.insert(
                     item.id.clone(),
                     (
@@ -203,7 +195,7 @@ impl VerifierBackend for CreusotBackend {
             return Some(Ok(results));
         }
 
-        let parsed = parse_creusot_output(&stdout, &stderr, exit_ok, &clean_items);
+        let parsed = parse_creusot_output(&stdout, &stderr, exit_ok, &eligible_items);
         results.extend(parsed);
         Some(Ok(results))
     }
@@ -252,6 +244,71 @@ fn item_short_name(id: &str) -> &str {
     id.rsplit("::").next().unwrap_or(id)
 }
 
+fn owner_fn_suffix(id: &str) -> Option<String> {
+    let mut parts = id.rsplitn(3, "::");
+    let fn_name = parts.next()?;
+    let owner = parts.next()?;
+    Some(format!("{owner}::{fn_name}"))
+}
+
+fn status_rank(status: ProofStatus) -> u8 {
+    match status {
+        ProofStatus::Counterexample => 3,
+        ProofStatus::Inconclusive => 2,
+        ProofStatus::Proved => 1,
+        _ => 0,
+    }
+}
+
+fn merge_status(prev: ProofStatus, next: ProofStatus) -> ProofStatus {
+    if status_rank(prev) >= status_rank(next) {
+        prev
+    } else {
+        next
+    }
+}
+
+enum LineItemMatch<'a> {
+    Unique(&'a str),
+    Ambiguous,
+    None,
+}
+
+fn match_line_to_item<'a>(
+    line: &str,
+    items: &'a [&ContractItem],
+    owner_fn_counts: &BTreeMap<String, usize>,
+    short_counts: &BTreeMap<&str, usize>,
+) -> LineItemMatch<'a> {
+    for item in items {
+        if line.contains(&item.id) {
+            return LineItemMatch::Unique(item.id.as_str());
+        }
+    }
+    for item in items {
+        if let Some(suffix) = owner_fn_suffix(&item.id)
+            && line.contains(&suffix)
+        {
+            return if owner_fn_counts.get(&suffix).copied().unwrap_or(0) > 1 {
+                LineItemMatch::Ambiguous
+            } else {
+                LineItemMatch::Unique(item.id.as_str())
+            };
+        }
+    }
+    for item in items {
+        let short = item_short_name(&item.id);
+        if has_word(line, short) {
+            return if short_counts.get(short).copied().unwrap_or(0) > 1 {
+                LineItemMatch::Ambiguous
+            } else {
+                LineItemMatch::Unique(item.id.as_str())
+            };
+        }
+    }
+    LineItemMatch::None
+}
+
 #[must_use]
 pub fn parse_creusot_output(
     stdout: &str,
@@ -259,6 +316,15 @@ pub fn parse_creusot_output(
     exit_ok: bool,
     items: &[&ContractItem],
 ) -> BTreeMap<String, (ProofStatus, Option<String>)> {
+    let mut short_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut owner_fn_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for item in items {
+        *short_counts.entry(item_short_name(&item.id)).or_insert(0) += 1;
+        if let Some(suffix) = owner_fn_suffix(&item.id) {
+            *owner_fn_counts.entry(suffix).or_insert(0) += 1;
+        }
+    }
+
     let mut per_item: BTreeMap<String, ProofStatus> = BTreeMap::new();
     let mut global_failure = false;
     let mut global_unknown = false;
@@ -272,15 +338,18 @@ pub fn parse_creusot_output(
         }
         let lower = line.to_ascii_lowercase();
 
-        let mut matched_on_line: Option<&str> = None;
-        for item in items {
-            let short = item_short_name(&item.id);
-            if line.contains(&item.id) || has_word(line, short) {
-                matched_on_line = Some(item.id.as_str());
-                current_item = Some(item.id.as_str());
-                break;
+        let matched_on_line = match match_line_to_item(line, items, &owner_fn_counts, &short_counts)
+        {
+            LineItemMatch::Unique(id) => {
+                current_item = Some(id);
+                Some(id)
             }
-        }
+            LineItemMatch::Ambiguous => {
+                current_item = None;
+                None
+            }
+            LineItemMatch::None => None,
+        };
 
         let target = matched_on_line.or(current_item);
 
@@ -294,7 +363,10 @@ pub fn parse_creusot_output(
 
         if is_cex {
             if let Some(id) = target {
-                per_item.insert(id.to_owned(), ProofStatus::Counterexample);
+                per_item
+                    .entry(id.to_owned())
+                    .and_modify(|prev| *prev = merge_status(*prev, ProofStatus::Counterexample))
+                    .or_insert(ProofStatus::Counterexample);
             } else {
                 global_failure = true;
             }
@@ -302,12 +374,16 @@ pub fn parse_creusot_output(
             if let Some(id) = target {
                 per_item
                     .entry(id.to_owned())
+                    .and_modify(|prev| *prev = merge_status(*prev, ProofStatus::Inconclusive))
                     .or_insert(ProofStatus::Inconclusive);
             } else {
                 global_unknown = true;
             }
         } else if is_valid && let Some(id) = target {
-            per_item.entry(id.to_owned()).or_insert(ProofStatus::Proved);
+            per_item
+                .entry(id.to_owned())
+                .and_modify(|prev| *prev = merge_status(*prev, ProofStatus::Proved))
+                .or_insert(ProofStatus::Proved);
         }
     }
 
@@ -410,5 +486,32 @@ mod tests {
         let garbage = "all good nothing happened\n";
         let res_garbage = parse_creusot_output(garbage, "", true, &[&a]);
         assert_eq!(res_garbage[&a.id].0, ProofStatus::Inconclusive);
+    }
+
+    #[test]
+    fn multi_goal_valid_then_unknown_is_inconclusive() {
+        let a = mk_contracted("src::lib::add");
+        let out = "Goal add: Valid\nGoal add: Unknown (timeout)\n";
+        let res = parse_creusot_output(out, "", true, &[&a]);
+        assert_eq!(res[&a.id].0, ProofStatus::Inconclusive);
+
+        let out_cex = "Goal add: Valid\nGoal add: Failed\n";
+        let res_cex = parse_creusot_output(out_cex, "", true, &[&a]);
+        assert_eq!(res_cex[&a.id].0, ProofStatus::Counterexample);
+    }
+
+    #[test]
+    fn ambiguous_short_name_fails_closed() {
+        let a = mk_contracted("src::mod_a::compute");
+        let b = mk_contracted("src::mod_b::compute");
+        let out = "Goal compute: Valid\n";
+        let res = parse_creusot_output(out, "", true, &[&a, &b]);
+        assert_eq!(res[&a.id].0, ProofStatus::Inconclusive);
+        assert_eq!(res[&b.id].0, ProofStatus::Inconclusive);
+
+        let qualified = "Goal mod_a::compute: Valid\nGoal mod_b::compute: Unknown\n";
+        let res_q = parse_creusot_output(qualified, "", true, &[&a, &b]);
+        assert_eq!(res_q[&a.id].0, ProofStatus::Proved);
+        assert_eq!(res_q[&b.id].0, ProofStatus::Inconclusive);
     }
 }

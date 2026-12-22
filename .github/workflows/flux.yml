@@ -17,10 +17,16 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y z3 libz3-dev
-      - name: Install pinned nightly toolchain with rustc-dev and llvm-tools-preview
-        uses: dtolnay/rust-toolchain@nightly-2025-05-01
+          if ! command -v stack >/dev/null 2>&1; then
+            curl -fsSL https://get.haskellstack.org/ | sh -s -- -d /usr/local/bin
+          fi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Install pinned nightly toolchain with rust-src, rustc-dev, and llvm-tools
+        uses: dtolnay/rust-toolchain@master
         with:
-          components: rustc-dev, llvm-tools-preview
+          toolchain: nightly-2026-11-23
+          components: rust-src, rustc-dev, llvm-tools
       - name: Install liquid-fixpoint and Flux (cargo xtask install)
         run: |
           git clone --depth 1 https://github.com/ucsd-progsys/liquid-fixpoint.git /tmp/liquid-fixpoint
@@ -29,10 +35,20 @@ jobs:
           (cd /tmp/flux && cargo xtask install)
       - name: Build cargo-rattle-contracts
         run: cargo build -p cargo-rattle-contracts
-      - name: Run rattle-contracts Flux verification bridge
-        run: cargo run -p cargo-rattle-contracts -- verify --root examples/bank_account --backend flux --manifest target/bank-account-flux.json --format text
+      - name: Run rattle-contracts Flux verification bridge (positive)
+        run: cargo run -p cargo-rattle-contracts -- verify --root examples/formal_core --backend flux --manifest target/formal-core-flux.json --format text
+      - name: Run rattle-contracts Flux verification bridge (negative mutant)
+        run: |
+          rm -rf /tmp/formal_core_neg
+          cp -r examples/formal_core /tmp/formal_core_neg
+          sed -i 's|../../crates/rattle-contracts|'"$PWD"'/crates/rattle-contracts|' /tmp/formal_core_neg/Cargo.toml
+          sed -i 's/ensures(ret == x + 1 && ret > 0)/ensures(ret == x + 2)/' /tmp/formal_core_neg/src/lib.rs
+          if cargo run -p cargo-rattle-contracts -- verify --root /tmp/formal_core_neg --backend flux --format text; then
+            echo "::error::Expected Flux verification to fail on mutated postcondition"
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: flux-proof-manifest
-          path: target/bank-account-flux.json
+          path: target/formal-core-flux.json
           if-no-files-found: warn

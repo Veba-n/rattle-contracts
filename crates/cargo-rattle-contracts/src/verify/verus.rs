@@ -11,7 +11,7 @@ use crate::codegen::{
 
 use super::{
     VerifierBackend, VerifyOptions, audit_no_proof_escapes, has_word, probe_command_version,
-    run_command_with_timeout, scan_item_files_for_escapes, write_harness_file,
+    run_command_with_timeout, scan_crate_src_for_escapes, write_harness_file_confined,
 };
 
 const VERUS_INSTALL_HINT: &str =
@@ -49,17 +49,7 @@ impl VerifierBackend for VerusBackend {
             opts.include_private,
             &codegen_opts,
         )?;
-        let all_contracted: Vec<&ContractItem> = manifest
-            .items
-            .iter()
-            .filter(|i| {
-                matches!(
-                    i.kind,
-                    rattle_ir::ItemKind::Fn | rattle_ir::ItemKind::Method
-                ) && i.status == rattle_ir::ContractStatus::Contracted
-            })
-            .collect();
-        let src_escapes = scan_item_files_for_escapes(root, &all_contracted, "verus");
+        let src_escapes = scan_crate_src_for_escapes(root, "verus");
         let code_escapes = audit_no_proof_escapes(&suite.code, "verus");
         if !src_escapes.is_empty() || !code_escapes.is_empty() {
             let mut parts = code_escapes;
@@ -71,7 +61,7 @@ impl VerifierBackend for VerusBackend {
                 parts.join("; ")
             ));
         }
-        write_harness_file(&opts.harness_path, &suite.code)?;
+        write_harness_file_confined(root, &opts.harness_path, &suite.code)?;
         Ok(suite)
     }
 
@@ -136,17 +126,7 @@ impl VerifierBackend for VerusBackend {
             .filter(|i| eligible_ids.contains(i.id.as_str()))
             .collect();
 
-        let all_contracted: Vec<&ContractItem> = manifest
-            .items
-            .iter()
-            .filter(|i| {
-                matches!(
-                    i.kind,
-                    rattle_ir::ItemKind::Fn | rattle_ir::ItemKind::Method
-                ) && i.status == rattle_ir::ContractStatus::Contracted
-            })
-            .collect();
-        let src_escapes = scan_item_files_for_escapes(root, &all_contracted, "verus");
+        let src_escapes = scan_crate_src_for_escapes(root, "verus");
         let code_escapes = audit_no_proof_escapes(&suite.code, "verus");
         if !src_escapes.is_empty() || !code_escapes.is_empty() {
             let mut parts = code_escapes;

@@ -64,9 +64,10 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         ("flux", "proved") => {
-            println!("Checking demo ... ok");
+            println!("flux: 0 refinement errors");
             ExitCode::SUCCESS
         }
+        ("flux", "empty") => ExitCode::SUCCESS,
         ("flux", "counterexample") => {
             eprintln!("error[E0999]: refinement type error");
             ExitCode::from(1)
@@ -120,7 +121,7 @@ fn setup_crate(root: &Path, lib_rs: &str) {
     fs::create_dir_all(root.join("src")).expect("mkdir src");
     fs::write(
         root.join("Cargo.toml"),
-        "[package]\nname = \"verify-demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "[package]\nname = \"verify-demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[package.metadata.flux]\nenabled = true\n",
     )
     .expect("write Cargo.toml");
     fs::write(root.join("src/lib.rs"), lib_rs).expect("write lib.rs");
@@ -402,6 +403,20 @@ pub fn inc(x: u32) -> u32 {
     x
 }
 "#,
+        r#"
+#[::verifier::external_body]
+#[contract(requires(x > 0), ensures(ret >= x))]
+pub fn inc(x: u32) -> u32 {
+    x
+}
+"#,
+        r#"
+#[contract(requires(x > 0), ensures(ret >= x))]
+pub fn inc(x: u32) -> u32 {
+    include!("secret.rs");
+    x
+}
+"#,
     ] {
         let dir_esc = tempfile::tempdir().expect("tempdir");
         setup_crate(dir_esc.path(), escape_src);
@@ -458,4 +473,113 @@ pub fn inc(x: u32) -> u32 {
     assert!(code.contains("verus! {"), "{code}");
     assert!(!code.contains("external_body"), "{code}");
     assert!(!code.contains("admit("), "{code}");
+}
+
+#[test]
+fn rattle_toml_verifier_bin_requires_trust_config_bins() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    setup_crate(
+        root,
+        r#"
+#[contract(requires(x > 0), ensures(ret >= x))]
+pub fn inc(x: u32) -> u32 {
+    x.saturating_add(1)
+}
+"#,
+    );
+    fs::write(
+        root.join("rattle.toml"),
+        format!(
+            "[verify]\nbackend = \"verus\"\nverifier_bin = \"{}\"\n",
+            mock_verifier_bin().display()
+        ),
+    )
+    .expect("write rattle.toml");
+
+    let rejected = Command::new(bin())
+        .args(["verify", "--root", root.to_str().unwrap(), "--no-cache"])
+        .env("MOCK_BACKEND", "verus")
+        .env("MOCK_MODE", "proved")
+        .output()
+        .expect("run verify without trust");
+    assert!(!rejected.status.success());
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        stderr.contains("refusing to execute verifier_bin/kani_bin from untrusted rattle.toml"),
+        "stderr={stderr}"
+    );
+
+    let trusted = Command::new(bin())
+        .args([
+            "verify",
+            "--root",
+            root.to_str().unwrap(),
+            "--no-cache",
+            "--trust-config-bins",
+        ])
+        .env("MOCK_BACKEND", "verus")
+        .env("MOCK_MODE", "proved")
+        .output()
+        .expect("run verify with trust");
+    assert!(
+        trusted.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&trusted.stdout),
+        String::from_utf8_lossy(&trusted.stderr)
+    );
+}
+
+#[test]
+fn flux_empty_output_and_missing_metadata_are_inconclusive() {
+    // (b) Flux exit-0 empty output -> Inconclusive
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    setup_crate(
+        root,
+        r#"
+#[contract(requires(x > 0), ensures(ret >= x))]
+pub fn inc(x: u32) -> u32 {
+    x.saturating_add(1)
+}
+"#,
+    );
+    let manifest_empty = root.join("manifest_empty.json");
+    let out_empty = run_backend_verify(
+        root,
+        "flux",
+        "empty",
+        &["--manifest", manifest_empty.to_str().unwrap()],
+    );
+    assert!(!out_empty.status.success());
+    let m = ContractManifest::from_json(&fs::read_to_string(&manifest_empty).unwrap()).unwrap();
+    assert_eq!(m.items[0].proof.status, ProofStatus::Inconclusive);
+
+    // (c) Flux missing [package.metadata.flux] enabled = true -> Inconclusive
+    let dir_no_meta = tempfile::tempdir().expect("tempdir");
+    let root_no_meta = dir_no_meta.path();
+    setup_crate(
+        root_no_meta,
+        r#"
+#[contract(requires(x > 0), ensures(ret >= x))]
+pub fn inc(x: u32) -> u32 {
+    x.saturating_add(1)
+}
+"#,
+    );
+    fs::write(
+        root_no_meta.join("Cargo.toml"),
+        "[package]\nname = \"verify-demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("overwrite Cargo.toml without flux metadata");
+    let manifest_no_meta = root_no_meta.join("manifest_no_meta.json");
+    let out_no_meta = run_backend_verify(
+        root_no_meta,
+        "flux",
+        "proved",
+        &["--manifest", manifest_no_meta.to_str().unwrap()],
+    );
+    assert!(!out_no_meta.status.success());
+    let m = ContractManifest::from_json(&fs::read_to_string(&manifest_no_meta).unwrap()).unwrap();
+    assert_eq!(m.items[0].proof.status, ProofStatus::Inconclusive);
 }

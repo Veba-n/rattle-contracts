@@ -144,6 +144,12 @@ enum InnerCmd {
         /// Override verifier binary (e.g., `cargo-creusot`, `cargo-flux`, `verus`, or mock shim).
         #[arg(long)]
         verifier_bin: Option<PathBuf>,
+        /// Allow executing `verifier_bin`/`kani_bin` configured in `rattle.toml`.
+        #[arg(long)]
+        trust_config_bins: bool,
+        /// Number of parallel verification jobs (defaults to `[verify].jobs` or `1`).
+        #[arg(long)]
+        jobs: Option<usize>,
     },
     /// Map inputs, outputs, contracts, and caller->callee boundaries across the workspace.
     Map {
@@ -359,6 +365,8 @@ fn run(cmd: InnerCmd) -> Result<ExitCode, String> {
             output,
             kani_bin,
             verifier_bin,
+            trust_config_bins,
+            jobs,
         } => cmd_verify(
             &root,
             config.as_deref(),
@@ -381,6 +389,8 @@ fn run(cmd: InnerCmd) -> Result<ExitCode, String> {
             output.as_deref(),
             kani_bin.as_deref(),
             verifier_bin.as_deref(),
+            trust_config_bins,
+            jobs,
         ),
         InnerCmd::Map {
             root,
@@ -931,8 +941,20 @@ fn cmd_verify(
     output: Option<&Path>,
     kani_bin: Option<&Path>,
     verifier_bin: Option<&Path>,
+    trust_config_bins: bool,
+    jobs: Option<usize>,
 ) -> Result<ExitCode, String> {
     let cfg = RattleConfig::load_or_default(root, config_path)?;
+    if verifier_bin.is_none()
+        && kani_bin.is_none()
+        && cfg.verify.resolved_verifier_bin().is_some()
+        && !trust_config_bins
+        && std::env::var("RATTLE_TRUST_CONFIG_BINS").ok().as_deref() != Some("1")
+    {
+        return Err(
+            "refusing to execute verifier_bin/kani_bin from untrusted rattle.toml; pass --trust-config-bins or --verifier-bin/--kani-bin".to_owned(),
+        );
+    }
     let mut merged_bindings = cfg.verify.type_bindings.clone();
     merged_bindings.extend(parse_type_bindings(type_binding)?);
 
@@ -956,6 +978,7 @@ fn cmd_verify(
         manifest_out: manifest_out.map(Path::to_path_buf),
         unwind: unwind.or(cfg.verify.unwind),
         timeout_secs: timeout_secs.unwrap_or(cfg.verify.timeout_secs),
+        jobs: jobs.unwrap_or(cfg.verify.jobs).max(1),
         no_cache,
         require_proved: require_proved || cfg.verify.require_proved,
         allow_bounded,

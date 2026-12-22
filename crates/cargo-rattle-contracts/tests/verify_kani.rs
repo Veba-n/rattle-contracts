@@ -628,3 +628,26 @@ pub fn slow(x: u32) -> u32 { x }
     assert!(stdout.contains("proof_inconclusive"), "{stdout}");
     assert!(stdout.contains("timed out"), "{stdout}");
 }
+
+#[test]
+fn verify_kani_jobs_flag_succeeds() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    setup_crate(
+        root,
+        r#"
+#[contract(requires(x > 0), ensures(ret >= x))]
+pub fn inc(x: u32) -> u32 {
+    x.saturating_add(1)
+}
+"#,
+    );
+    let log = root.join("jobs.log");
+    let out = run_verify(root, "proved", &log, &["--backend", "kani", "--jobs", "2"]);
+    assert!(
+        out.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

@@ -182,6 +182,15 @@ cargo test -p example-bank-account --tests
 
 - **Varsayılanlar:** `default = ["std", "runtime-checks-debug"]`.
 - **Kontrol anahtarları (öncelik sırasıyla):** `runtime-checks-off` (her zaman kapalı, en yüksek öncelik) > `runtime-checks` (her zaman açık) > `runtime-checks-debug` (`cfg!(debug_assertions)`).
+- **Release derleme profilleri:**
+
+| Profil / Feature | `cargo test` / Debug | `cargo build --release` | Önerilen Kullanım |
+| :--- | :---: | :---: | :--- |
+| `runtime-checks-debug` *(varsayılan)* | Etkin | Devre dışı | Release'te sıfır ek yük istenen genel kütüphane ve uygulamalar |
+| `runtime-checks` | Etkin | **Etkin** | Üretimde sözleşme zorunluluğu gereken güvenlik-kritik sınırlar |
+| `runtime-checks-off` | Devre dışı | Devre dışı | Sözleşmelerin yalnızca biçimsel kanıtlarla doğrulandığı durumlar |
+
+- **`v0.6.1` güvenlik ve doğrulayıcı sıkılaştırmaları:** Config üzerinden gelen doğrulayıcı ikilileri için `--trust-config-bins` kapısı, çalışma alanı sınırlı yollar, `audit_no_proof_escapes` AST geçişi, zaman aşımında süreç-grubu sonlandırma, SHA-256 kanıt önbellek anahtarları ve `--jobs` paralel doğrulama.
 - **İhlal yönetimi ve loglama:** `custom-handler`, `audit-only` (yalnızca üst seviye ikili dosyalarda/binary'lerde kullanın), `log`, `tracing`, `defmt` (`1.81+`), `portable-atomic`.
 - **Biçimsel ve nightly köprüler:** `kani` (Mod A `#[cfg(kani)]` `kani::assume` / `kani::assert` / `kani::cover!` indirgemesi), `kani-contracts` (Mod B `-Zfunction-contracts`, `(*result)` ve `#[kani::modifies]`), `creusot`, `flux` (`#[allow(unknown_lints, unexpected_cfgs)]` ile `#[cfg_attr(...)]` yayar) ve `core-contracts` (`#![feature(contracts)]`, nightly).
 - **MSRV ve hedefler:** Kütüphaneler (`rattle-core`, `rattle-ir`, `rattle-macros`, `rattle-contracts`) **`1.71+`** (Edition 2021; `defmt` `1.81+` ister). `cargo-rattle-contracts` CLI aracı **`1.88+`** (Edition 2024) ister. `core-contracts` ve `rattle-lint` **nightly** gerektirir. Linux, macOS ve Windows; `rustc` `1.71` / `1.81` / `1.88`; `thumbv6m-none-eabi`, `thumbv7em-none-eabihf` ve `wasm32-unknown-unknown` hedeflerinde doğrulanmıştır; [`kani.yml`](https://github.com/Veba-n/rattle-contracts/blob/main/.github/workflows/kani.yml) ile engelleyici Kani kanıt CI kapısı ve [`creusot.yml`](https://github.com/Veba-n/rattle-contracts/blob/main/.github/workflows/creusot.yml), [`flux.yml`](https://github.com/Veba-n/rattle-contracts/blob/main/.github/workflows/flux.yml), [`verus.yml`](https://github.com/Veba-n/rattle-contracts/blob/main/.github/workflows/verus.yml) ile danışma amaçlı (`continue-on-error: true`) tümdengelimli CI çalıştırılır.

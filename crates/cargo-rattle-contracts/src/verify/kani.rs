@@ -1,5 +1,8 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rattle_ir::{ContractManifest, ProofStatus};
 
@@ -10,7 +13,7 @@ use crate::codegen::{
 
 use super::{
     VerifierBackend, VerifyOptions, has_word, probe_command_version, run_command_with_timeout,
-    write_harness_file,
+    write_harness_file_confined,
 };
 
 const KANI_INSTALL_HINT: &str =
@@ -45,7 +48,7 @@ impl VerifierBackend for KaniBackend {
             opts.include_private,
             &codegen_opts,
         )?;
-        write_harness_file(&opts.harness_path, &suite.code)?;
+        write_harness_file_confined(root, &opts.harness_path, &suite.code)?;
         Ok(suite)
     }
 
@@ -88,6 +91,52 @@ impl VerifierBackend for KaniBackend {
             opts.unwind,
             harness.invariant_checked,
             false,
+        )
+    }
+
+    fn run_batch(
+        &self,
+        root: &Path,
+        _manifest: &ContractManifest,
+        suite: &GeneratedSuite,
+        version: &str,
+        opts: &VerifyOptions,
+    ) -> Option<Result<BTreeMap<String, (ProofStatus, Option<String>)>, String>> {
+        let eligible: Vec<&GeneratedHarness> = suite
+            .harnesses
+            .iter()
+            .filter(|h| h.skip_reason.is_none() && h.harness_name.is_some())
+            .collect();
+        if opts.jobs <= 1 || eligible.len() <= 1 {
+            return None;
+        }
+
+        let worker_count = opts.jobs.min(eligible.len());
+        let next_idx = AtomicUsize::new(0);
+        let results: Mutex<BTreeMap<String, (ProofStatus, Option<String>)>> =
+            Mutex::new(BTreeMap::new());
+
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| {
+                    loop {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some(harness) = eligible.get(idx) else {
+                            break;
+                        };
+                        let res = self.verify_item(root, harness, version, opts);
+                        if let Ok(mut map) = results.lock() {
+                            map.insert(harness.item_id.clone(), res);
+                        }
+                    }
+                });
+            }
+        });
+
+        Some(
+            results
+                .into_inner()
+                .map_err(|_| "Kani parallel worker mutex poisoned".to_owned()),
         )
     }
 }

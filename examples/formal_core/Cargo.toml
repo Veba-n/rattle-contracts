@@ -1,0 +1,21 @@
+[package]
+name = "example-formal-core"
+version = "0.6.1"
+edition = "2021"
+rust-version = "1.71"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace]
+
+[package.metadata.flux]
+enabled = true
+
+[features]
+creusot = ["rattle-contracts/creusot"]
+flux = ["rattle-contracts/flux"]
+kani = ["rattle-contracts/kani"]
+kani-contracts = ["rattle-contracts/kani-contracts"]
+
+[dependencies]
+rattle-contracts = { path = "../../crates/rattle-contracts", default-features = false, features = ["runtime-checks-debug"] }

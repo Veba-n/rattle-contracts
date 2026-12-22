@@ -175,6 +175,15 @@ cargo test -p example-bank-account --tests
 
 - **Defaults:** `default = ["std", "runtime-checks-debug"]`.
 - **Check toggles:** `runtime-checks-off` (false, highest precedence) > `runtime-checks` (always on) > `runtime-checks-debug` (`debug_assertions`).
+- **Release-build profiles:**
+
+| Profile / Feature | `cargo test` / Debug | `cargo build --release` | Recommended Use |
+| :--- | :---: | :---: | :--- |
+| `runtime-checks-debug` *(default)* | Active | Compiled out | General libraries/apps where zero release overhead is desired |
+| `runtime-checks` | Active | **Active** | Safety-critical / security boundaries enforcing contracts in production |
+| `runtime-checks-off` | Compiled out | Compiled out | Global override when contracts are discharged purely by formal proofs |
+
+- **`v0.6.1` security & verifier hardening:** `--trust-config-bins` gate for config-supplied verifier binaries, workspace-confined proof paths, `audit_no_proof_escapes` AST pass, process-group kill on timeout, SHA-256 proof cache keys, and `--jobs` parallel verification.
 - **Violation handling & logging:** `custom-handler`, `audit-only` (top-level binaries only), `log`, `tracing`, `defmt` (`1.81+`), `portable-atomic`.
 - **Formal & nightly bridges:** `kani` (Mode A `#[cfg(kani)]` `kani::assume` / `kani::assert` / `kani::cover!` lowering), `kani-contracts` (Mode B `-Zfunction-contracts` with `(*result)` and `#[kani::modifies]`), `creusot`, `flux` (emitting `#[cfg_attr(...)]` with `#[allow(unknown_lints, unexpected_cfgs)]`), and `core-contracts` (`#![feature(contracts)]`, nightly).
 - **MSRV & targets:** Libraries (`rattle-core`, `rattle-ir`, `rattle-macros`, `rattle-contracts`) target **`1.71+`** (Edition 2021; `defmt` needs `1.81+`). `cargo-rattle-contracts` targets **`1.88+`** (Edition 2024). `core-contracts` and `rattle-lint` require **nightly**. Verified across Linux, macOS, and Windows; `rustc` `1.71` / `1.81` / `1.88`; cross targets `thumbv6m-none-eabi`, `thumbv7em-none-eabihf`, and `wasm32-unknown-unknown`; blocking Kani proof CI ([`kani.yml`](https://github.com/Veba-n/rattle-contracts/blob/main/.github/workflows/kani.yml)); and advisory deductive CI ([`creusot.yml`](https://github.com/Veba-n/rattle-contracts/blob/main/.github/workflows/creusot.yml), [`flux.yml`](https://github.com/Veba-n/rattle-contracts/blob/main/.github/workflows/flux.yml), [`verus.yml`](https://github.com/Veba-n/rattle-contracts/blob/main/.github/workflows/verus.yml), `continue-on-error: true`).

@@ -18,24 +18,30 @@ jobs:
             os: ubuntu-latest
             archive: tar.gz
             bin: cargo-rattle-contracts
+            allow_fail: false
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             archive: tar.gz
             bin: cargo-rattle-contracts
+            allow_fail: false
           - target: x86_64-apple-darwin
             os: macos-latest
             archive: tar.gz
             bin: cargo-rattle-contracts
+            allow_fail: true
           - target: aarch64-apple-darwin
             os: macos-latest
             archive: tar.gz
             bin: cargo-rattle-contracts
+            allow_fail: true
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
             bin: cargo-rattle-contracts.exe
+            allow_fail: false
 
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.allow_fail || false }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.88.0
@@ -91,13 +97,50 @@ jobs:
 
   release:
     needs: [build-cli, package-plugin]
+    if: always() && needs.package-plugin.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
+      - name: Verify required release artifacts
+        id: check-assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          required=(
+            "release-assets/cargo-rattle-contracts-x86_64-unknown-linux-gnu.tar.gz"
+            "release-assets/cargo-rattle-contracts-aarch64-unknown-linux-gnu.tar.gz"
+            "release-assets/cargo-rattle-contracts-x86_64-pc-windows-msvc.zip"
+          )
+          for asset in "${required[@]}"; do
+            if [ ! -f "$asset" ]; then
+              echo "::error::Missing required release artifact: $asset"
+              exit 1
+            fi
+          done
+          if ! compgen -G "release-assets/rattle-contracts-agent-plugin-*.tar.gz" >/dev/null; then
+            echo "::error::Missing required agent-plugin release artifact"
+            exit 1
+          fi
+
+          missing_macos=()
+          for target in x86_64-apple-darwin aarch64-apple-darwin; do
+            if [ ! -f "release-assets/cargo-rattle-contracts-${target}.tar.gz" ]; then
+              missing_macos+=("${target}")
+            fi
+          done
+
+          if [ "${#missing_macos[@]}" -gt 0 ]; then
+            note="> **Note:** macOS CLI artifacts (${missing_macos[*]}) were omitted from this release due to GitHub-hosted runner queue cancellation."
+            echo "::warning::${note}"
+            echo "release_note=${note}" >> "$GITHUB_OUTPUT"
+          else
+            echo "release_note=" >> "$GITHUB_OUTPUT"
+          fi
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          body: ${{ steps.check-assets.outputs.release_note }}
           files: release-assets/*

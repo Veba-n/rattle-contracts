@@ -9,7 +9,7 @@ use crate::codegen::{GeneratedHarness, GeneratedSuite};
 use super::{
     VerifierBackend, VerifyOptions, contains_ident_pattern, has_word, normalize_tokens,
     probe_command_version, run_command_with_timeout, sanitize_item_harness_name,
-    scan_item_files_for_escapes,
+    scan_crate_src_for_escapes,
 };
 
 const FLUX_INSTALL_HINT: &str =
@@ -88,6 +88,12 @@ impl VerifierBackend for FluxBackend {
         let Some(_) = harness.harness_name.as_deref() else {
             return (ProofStatus::Skipped, harness.skip_reason.clone());
         };
+        if !has_flux_metadata_enabled(root) {
+            return (
+                ProofStatus::Inconclusive,
+                Some("missing [package.metadata.flux] enabled = true".to_owned()),
+            );
+        }
         let cmd = build_flux_command(opts.resolved_verifier_bin());
         let Ok((stdout, stderr, exit_ok, timed_out)) =
             run_command_with_timeout(cmd, root, "Flux", opts.timeout_secs)
@@ -112,7 +118,13 @@ impl VerifierBackend for FluxBackend {
             );
         }
         if exit_ok && !has_flux_errors(&combined) {
-            return (ProofStatus::Proved, None);
+            if has_flux_verification_evidence(&combined) {
+                return (ProofStatus::Proved, None);
+            }
+            return (
+                ProofStatus::Inconclusive,
+                Some("Flux exited 0 without explicit verification output (fail-closed)".to_owned()),
+            );
         }
         (
             ProofStatus::Inconclusive,
@@ -145,31 +157,34 @@ impl VerifierBackend for FluxBackend {
             return Some(Ok(BTreeMap::new()));
         }
 
-        let escape_findings = scan_item_files_for_escapes(root, &eligible_items, "flux");
-        let clean_items: Vec<&ContractItem> = eligible_items
-            .iter()
-            .copied()
-            .filter(|i| !escape_findings.contains_key(&i.file))
-            .collect();
-
+        let escape_findings = scan_crate_src_for_escapes(root, "flux");
         let mut results: BTreeMap<String, (ProofStatus, Option<String>)> = BTreeMap::new();
-        for item in &eligible_items {
-            if let Some(findings) = escape_findings.get(&item.file) {
+        if !escape_findings.is_empty() {
+            let summary: Vec<String> = escape_findings
+                .iter()
+                .map(|(file, findings)| format!("{file}: {}", findings.join(", ")))
+                .collect();
+            let detail = format!(
+                "proof escape detected in crate src/: {}",
+                summary.join("; ")
+            );
+            for item in &eligible_items {
                 results.insert(
                     item.id.clone(),
-                    (
-                        ProofStatus::Inconclusive,
-                        Some(format!(
-                            "proof escape detected in {}: {}",
-                            item.file,
-                            findings.join(", ")
-                        )),
-                    ),
+                    (ProofStatus::Inconclusive, Some(detail.clone())),
                 );
             }
+            return Some(Ok(results));
         }
 
-        if clean_items.is_empty() {
+        if !has_flux_metadata_enabled(root) {
+            let detail = "missing [package.metadata.flux] enabled = true".to_owned();
+            for item in &eligible_items {
+                results.insert(
+                    item.id.clone(),
+                    (ProofStatus::Inconclusive, Some(detail.clone())),
+                );
+            }
             return Some(Ok(results));
         }
 
@@ -181,7 +196,7 @@ impl VerifierBackend for FluxBackend {
             };
 
         if timed_out {
-            for item in clean_items {
+            for item in eligible_items {
                 results.insert(
                     item.id.clone(),
                     (
@@ -193,7 +208,7 @@ impl VerifierBackend for FluxBackend {
             return Some(Ok(results));
         }
 
-        let parsed = parse_flux_output(&stdout, &stderr, exit_ok, &clean_items);
+        let parsed = parse_flux_output(&stdout, &stderr, exit_ok, &eligible_items);
         results.extend(parsed);
         Some(Ok(results))
     }
@@ -288,6 +303,34 @@ pub fn is_flux_refinement_eligible(item: &ContractItem) -> Result<(), &'static s
     Ok(())
 }
 
+fn has_flux_metadata_enabled(root: &Path) -> bool {
+    let cargo_toml = root.join("Cargo.toml");
+    let Ok(content) =
+        crate::config::read_to_string_bounded(&cargo_toml, crate::config::MAX_SOURCE_BYTES)
+    else {
+        return false;
+    };
+    let Ok(val) = content.parse::<toml::Value>() else {
+        return false;
+    };
+    val.get("package")
+        .and_then(|p| p.get("metadata"))
+        .and_then(|m| m.get("flux"))
+        .and_then(|f| f.get("enabled"))
+        .and_then(toml::Value::as_bool)
+        == Some(true)
+}
+
+fn has_flux_verification_evidence(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("flux: verified")
+        || lower.contains("flux checked")
+        || lower.contains("0 refinement errors")
+        || lower.contains("refinement checks passed")
+        || lower.contains("flux-rs")
+        || lower.contains("liquid-fixpoint")
+}
+
 fn has_flux_errors(text: &str) -> bool {
     text.lines().any(|raw| {
         let line = raw.trim();
@@ -365,8 +408,23 @@ pub fn parse_flux_output(
     }
 
     if exit_ok && !has_flux_errors(&combined) {
-        for item in items {
-            out.insert(item.id.clone(), (ProofStatus::Proved, None));
+        if has_flux_verification_evidence(&combined) {
+            for item in items {
+                out.insert(item.id.clone(), (ProofStatus::Proved, None));
+            }
+        } else {
+            for item in items {
+                out.insert(
+                    item.id.clone(),
+                    (
+                        ProofStatus::Inconclusive,
+                        Some(
+                            "Flux exited 0 without explicit verification output (fail-closed)"
+                                .to_owned(),
+                        ),
+                    ),
+                );
+            }
         }
         return out;
     }
@@ -440,11 +498,34 @@ mod tests {
     #[test]
     fn parses_flux_outputs() {
         let a = mk_item("src::lib::inc", vec!["x > 0"], vec!["ret >= x"]);
-        let res_ok = parse_flux_output("", "", true, &[&a]);
+        let res_empty = parse_flux_output("", "", true, &[&a]);
+        assert_eq!(res_empty[&a.id].0, ProofStatus::Inconclusive);
+
+        let res_ok = parse_flux_output("flux: 0 refinement errors\n", "", true, &[&a]);
         assert_eq!(res_ok[&a.id].0, ProofStatus::Proved);
 
         let err_out = "error[E0999]: refinement type error\n --> src/lib.rs:10:5\n";
         let res_err = parse_flux_output("", err_out, false, &[&a]);
         assert_eq!(res_err[&a.id].0, ProofStatus::Counterexample);
+    }
+
+    #[test]
+    fn checks_flux_cargo_metadata_enabled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(!has_flux_metadata_enabled(dir.path()));
+
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("write Cargo.toml");
+        assert!(!has_flux_metadata_enabled(dir.path()));
+
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[package.metadata.flux]\nenabled = true\n",
+        )
+        .expect("write Cargo.toml");
+        assert!(has_flux_metadata_enabled(dir.path()));
     }
 }

@@ -13,18 +13,35 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install pinned Creusot toolchain
+      - name: Install system dependencies for Creusot and Why3
         run: |
-          # Pinned Creusot CLI & Why3/Z3 setup (advisory)
-          cargo install --locked --git https://github.com/creusot-rs/creusot --tag v0.3.0 cargo-creusot
+          sudo apt-get update
+          sudo apt-get install -y opam z3 libgmp-dev pkg-config
+      - name: Install pinned nightly toolchain for Creusot
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-06
+          components: rustfmt, rustc-dev, llvm-tools
+      - name: Install pinned Creusot v0.16.0 toolchain
+        run: |
+          cargo install --locked --git https://github.com/creusot-rs/creusot --tag v0.16.0 cargo-creusot
           cargo creusot setup
       - name: Build cargo-rattle-contracts
         run: cargo build -p cargo-rattle-contracts
-      - name: Run rattle-contracts Creusot verification bridge
-        run: cargo run -p cargo-rattle-contracts -- verify --root examples/bank_account --backend creusot --manifest target/bank-account-creusot.json --format text
+      - name: Run rattle-contracts Creusot verification bridge (positive)
+        run: cargo run -p cargo-rattle-contracts -- verify --root examples/formal_core --backend creusot --manifest target/formal-core-creusot.json --format text
+      - name: Run rattle-contracts Creusot verification bridge (negative mutant)
+        run: |
+          rm -rf /tmp/formal_core_neg
+          cp -r examples/formal_core /tmp/formal_core_neg
+          sed -i 's|../../crates/rattle-contracts|'"$PWD"'/crates/rattle-contracts|' /tmp/formal_core_neg/Cargo.toml
+          sed -i 's/ensures(ret == x + 1 && ret > 0)/ensures(ret == x + 2)/' /tmp/formal_core_neg/src/lib.rs
+          if cargo run -p cargo-rattle-contracts -- verify --root /tmp/formal_core_neg --backend creusot --format text; then
+            echo "::error::Expected Creusot verification to fail on mutated postcondition"
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: creusot-proof-manifest
-          path: target/bank-account-creusot.json
+          path: target/formal-core-creusot.json
           if-no-files-found: warn

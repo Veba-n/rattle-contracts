@@ -14,20 +14,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Download and install Verus release archive
+      - name: Download and install pinned Verus release archive
         run: |
-          VERUS_URL=$(curl -sL https://api.github.com/repos/verus-lang/verus/releases/latest | python3 -c "import sys, json; assets=json.load(sys.stdin)['assets']; print(next(a['browser_download_url'] for a in assets if a['name'].endswith('verus-x86-linux.zip')))")
-          curl -sL "$VERUS_URL" -o /tmp/verus-x86-linux.zip
+          curl -fsSL "https://github.com/verus-lang/verus/releases/download/release/0.2026.12.20.7c69201/verus-0.2026.12.20.7c69201-x86-linux.zip" -o /tmp/verus-x86-linux.zip
           unzip -q /tmp/verus-x86-linux.zip -d /tmp/verus
           echo "/tmp/verus/verus-x86-linux" >> "$GITHUB_PATH"
+          /tmp/verus/verus-x86-linux/verus --version
       - name: Build cargo-rattle-contracts
         run: cargo build -p cargo-rattle-contracts
       - name: Run Verus standalone codegen
-        run: cargo run -p cargo-rattle-contracts -- verus --root examples/bank_account -o target/bank-account-verus.rs
-      - name: Run rattle-contracts Verus verification bridge
-        run: cargo run -p cargo-rattle-contracts -- verify --root examples/bank_account --backend verus --manifest target/bank-account-verus.json --format text
+        run: cargo run -p cargo-rattle-contracts -- verus --root examples/formal_core -o target/formal-core-verus.rs
+      - name: Run rattle-contracts Verus verification bridge (positive)
+        run: cargo run -p cargo-rattle-contracts -- verify --root examples/formal_core --backend verus --manifest target/formal-core-verus.json --format text
+      - name: Run rattle-contracts Verus verification bridge (negative mutant)
+        run: |
+          rm -rf /tmp/formal_core_neg
+          cp -r examples/formal_core /tmp/formal_core_neg
+          sed -i 's|../../crates/rattle-contracts|'"$PWD"'/crates/rattle-contracts|' /tmp/formal_core_neg/Cargo.toml
+          sed -i 's/ensures(ret == x + 1 && ret > 0)/ensures(ret == x + 2)/' /tmp/formal_core_neg/src/lib.rs
+          if cargo run -p cargo-rattle-contracts -- verify --root /tmp/formal_core_neg --backend verus --format text; then
+            echo "::error::Expected Verus verification to fail on mutated postcondition"
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: verus-proof-manifest
-          path: target/bank-account-verus.json
+          path: target/formal-core-verus.json
           if-no-files-found: warn

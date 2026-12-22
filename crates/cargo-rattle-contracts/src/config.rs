@@ -51,6 +51,10 @@ pub struct RattleConfig {
     pub verify: VerifyConfig,
 }
 
+fn default_verify_jobs() -> usize {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VerifyConfig {
@@ -59,6 +63,8 @@ pub struct VerifyConfig {
     pub cache_path: PathBuf,
     pub unwind: Option<u32>,
     pub timeout_secs: u64,
+    #[serde(default = "default_verify_jobs")]
+    pub jobs: usize,
     pub require_proved: bool,
     pub arbitrary: bool,
     pub type_bindings: BTreeMap<String, String>,
@@ -75,6 +81,7 @@ impl Default for VerifyConfig {
             cache_path: PathBuf::from("target/rattle-proof-cache.json"),
             unwind: None,
             timeout_secs: 120,
+            jobs: 1,
             require_proved: false,
             arbitrary: false,
             type_bindings: BTreeMap::new(),
