@@ -16,6 +16,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Download and install pinned Verus release archive
         run: |
+          rustup toolchain install 1.100.1-x86_64-unknown-linux-gnu --profile minimal
           curl -fsSL "https://github.com/verus-lang/verus/releases/download/release/0.2026.12.20.7c69201/verus-0.2026.12.20.7c69201-x86-linux.zip" -o /tmp/verus-x86-linux.zip
           unzip -q /tmp/verus-x86-linux.zip -d /tmp/verus
           echo "/tmp/verus/verus-x86-linux" >> "$GITHUB_PATH"

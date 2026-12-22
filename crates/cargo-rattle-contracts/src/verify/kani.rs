@@ -304,12 +304,22 @@ pub fn parse_kani_output(
     }
 
     let detail = if !exit_ok {
-        let hint = stderr
+        let hint = stdout
             .lines()
-            .rev()
+            .chain(stderr.lines())
             .map(str::trim)
-            .find(|l| !l.is_empty())
-            .map(|l| l.chars().take(200).collect::<String>());
+            .rfind(|l| {
+                let low = l.to_ascii_lowercase();
+                low.contains("error") || low.contains("failed") || low.contains("no harness")
+            })
+            .or_else(|| {
+                stderr
+                    .lines()
+                    .chain(stdout.lines())
+                    .map(str::trim)
+                    .rfind(|l| !l.is_empty())
+            })
+            .map(|l| l.chars().take(240).collect::<String>());
         match hint {
             Some(line) => {
                 format!("Kani exited with non-zero status without clean proof summary: {line}")
