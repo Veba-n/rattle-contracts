@@ -24,6 +24,7 @@ jobs:
           components: rustfmt, rustc-dev, llvm-tools
       - name: Install pinned Creusot v0.16.0 toolchain
         run: |
+          opam init -y --bare --disable-sandboxing
           rm -rf /tmp/creusot
           git clone --depth 1 --branch v0.16.0 https://github.com/creusot-rs/creusot /tmp/creusot
           (cd /tmp/creusot && ./INSTALL)
