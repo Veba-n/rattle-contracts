@@ -27,7 +27,28 @@ impl VerifierBackend for CreusotBackend {
             || "`cargo creusot`".to_owned(),
             |p| format!("`{}`", p.display()),
         );
-        probe_command_version(cmd, root, &label, "creusot", CREUSOT_INSTALL_HINT)
+        match probe_command_version(cmd, root, &label, "creusot", CREUSOT_INSTALL_HINT) {
+            Ok(v) => Ok(v),
+            Err(orig_err) if bin_override.is_none() => {
+                // Creusot v0.16+ passes `--version` to `creusot-rustc` and rejects it; probe `--help`.
+                let mut help_cmd = build_creusot_command(None);
+                help_cmd.arg("--help");
+                let (stdout, stderr, exit_ok, timed_out) =
+                    run_command_with_timeout(help_cmd, root, &label, 15)?;
+                if exit_ok && !timed_out {
+                    let combined = format!("{stdout}\n{stderr}");
+                    let line = combined
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| l.to_ascii_lowercase().contains("creusot"))
+                        .unwrap_or("creusot (cli verified via --help)");
+                    Ok(line.to_owned())
+                } else {
+                    Err(orig_err)
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn prepare(

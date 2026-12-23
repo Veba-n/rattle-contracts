@@ -28,11 +28,12 @@ jobs:
           path: |
             ~/.opam
             ~/.local/share/creusot
+            ~/.config/creusot
             ~/.cargo/bin/cargo-creusot
-          key: creusot-v0.16.0-${{ runner.os }}-nightly-2026-10-26
+          key: creusot-v0.16.0-${{ runner.os }}-nightly-2026-10-26-v2
       - name: Install pinned Creusot v0.16.0 toolchain
         run: |
-          if [ ! -x "$HOME/.local/share/creusot/toolchains/nightly-2026-10-26/bin/creusot-rustc" ] || ! command -v cargo-creusot >/dev/null 2>&1; then
+          if [ ! -x "$HOME/.local/share/creusot/toolchains/nightly-2026-10-26/bin/creusot-rustc" ] || [ ! -f "$HOME/.config/creusot/why3.conf" ] || ! command -v cargo-creusot >/dev/null 2>&1; then
             opam init -y --bare --disable-sandboxing || true
             opam option --global depext=false
             rm -rf /tmp/creusot
@@ -40,7 +41,7 @@ jobs:
             (cd /tmp/creusot && ./INSTALL)
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          cargo creusot --version
+          cargo creusot --help >/dev/null
       - name: Build cargo-rattle-contracts
         run: cargo build -p cargo-rattle-contracts
       - name: Run rattle-contracts Creusot verification bridge (positive)
