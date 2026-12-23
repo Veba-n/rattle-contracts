@@ -60,7 +60,7 @@ jobs:
           sed -i 's/features = \["runtime-checks-debug"\]/features = ["runtime-checks-debug", "flux"]/' /tmp/formal_core_flux/Cargo.toml
           (cd /tmp/formal_core_flux && cargo add flux-rs --git https://github.com/flux-rs/flux.git)
           echo "=== RAW cargo flux ==="
-          (cd /tmp/formal_core_flux && cargo flux --features flux 2>&1) || true
+          (cd /tmp/formal_core_flux && RUSTFLAGS="--cfg flux" cargo flux --features flux 2>&1) || true
           echo "=== rattle-contracts verify --backend flux ==="
           cargo run -p cargo-rattle-contracts -- verify --root /tmp/formal_core_flux --backend flux --manifest target/formal-core-flux.json --format text
       - name: Run rattle-contracts Flux verification bridge (negative mutant)
@@ -68,6 +68,8 @@ jobs:
           rm -rf /tmp/formal_core_neg
           cp -r /tmp/formal_core_flux /tmp/formal_core_neg
           sed -i 's/ensures(ret == x + 1 && ret > 0)/ensures(ret == x + 2)/' /tmp/formal_core_neg/src/lib.rs
+          echo "=== RAW cargo flux (negative mutant) ==="
+          (cd /tmp/formal_core_neg && RUSTFLAGS="--cfg flux" cargo flux --features flux 2>&1) || true
           if cargo run -p cargo-rattle-contracts -- verify --root /tmp/formal_core_neg --backend flux --format text; then
             echo "::error::Expected Flux verification to fail on mutated postcondition"
             exit 1

@@ -573,6 +573,10 @@ pub(crate) fn run_command_with_timeout(
     label: &str,
     timeout_secs: u64,
 ) -> Result<(String, String, bool, bool), String> {
+    let explicit_envs: Vec<(std::ffi::OsString, Option<std::ffi::OsString>)> = cmd
+        .get_envs()
+        .map(|(k, v)| (k.to_os_string(), v.map(std::ffi::OsStr::to_os_string)))
+        .collect();
     let preserved_env: Vec<(&str, std::ffi::OsString)> = VERIFIER_ENV_ALLOWLIST
         .iter()
         .filter_map(|&k| std::env::var_os(k).map(|v| (k, v)))
@@ -580,6 +584,16 @@ pub(crate) fn run_command_with_timeout(
     cmd.env_clear();
     for (k, v) in preserved_env {
         cmd.env(k, v);
+    }
+    for (k, v) in explicit_envs {
+        match v {
+            Some(val) => {
+                cmd.env(k, val);
+            }
+            None => {
+                cmd.env_remove(k);
+            }
+        }
     }
 
     #[cfg(unix)]

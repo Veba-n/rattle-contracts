@@ -706,6 +706,21 @@ fn lower_fn_with_type_invariant(
     };
 
     inject_hir_marker(&mut new_block, "__RATTLE_MARKER_CONTRACT");
+    if cfg!(any(feature = "creusot", feature = "flux")) {
+        let pure_block = original_block;
+        let pure_cfg = match (cfg!(feature = "creusot"), cfg!(feature = "flux")) {
+            (true, true) => quote!(any(creusot, flux)),
+            (true, false) => quote!(creusot),
+            (false, true) => quote!(flux),
+            (false, false) => unreachable!(),
+        };
+        new_block = syn::parse_quote!({
+            #[cfg(#pure_cfg)]
+            #pure_block
+            #[cfg(not(#pure_cfg))]
+            #new_block
+        });
+    }
     *item_fn.block = new_block;
 
     if cfg!(any(

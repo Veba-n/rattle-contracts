@@ -244,8 +244,15 @@ fn build_flux_probe_command(bin_override: Option<&Path>) -> Command {
 
 fn build_flux_command(root: &Path, bin_override: Option<&Path>) -> Command {
     let mut cmd = build_flux_probe_command(bin_override);
-    if bin_override.is_none() && has_flux_feature(root) {
-        cmd.args(["--features", "flux"]);
+    if bin_override.is_none() {
+        let flags = match std::env::var("RUSTFLAGS") {
+            Ok(existing) if !existing.trim().is_empty() => format!("{existing} --cfg flux"),
+            _ => "--cfg flux".to_owned(),
+        };
+        cmd.env("RUSTFLAGS", flags);
+        if has_flux_feature(root) {
+            cmd.args(["--features", "flux"]);
+        }
     }
     cmd
 }

@@ -51,6 +51,7 @@ jobs:
           sed -i 's|../../crates/rattle-contracts|'"$PWD"'/crates/rattle-contracts|' /tmp/formal_core_creusot/Cargo.toml
           sed -i 's/features = \["runtime-checks-debug"\]/features = ["runtime-checks-debug", "creusot"]/' /tmp/formal_core_creusot/Cargo.toml
           (cd /tmp/formal_core_creusot && cargo add creusot-std --git https://github.com/creusot-rs/creusot --tag v0.16.0)
+          (cd /tmp/formal_core_creusot && cargo creusot init)
           echo "=== RAW cargo creusot prove ==="
           (cd /tmp/formal_core_creusot && cargo creusot prove 2>&1) || true
           echo "=== rattle-contracts verify --backend creusot ==="
