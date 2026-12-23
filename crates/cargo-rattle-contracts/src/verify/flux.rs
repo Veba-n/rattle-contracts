@@ -332,6 +332,14 @@ pub fn is_flux_refinement_eligible(item: &ContractItem) -> Result<(), &'static s
             return Err("unsupported in flux refinement subset");
         }
     }
+    if item
+        .inputs
+        .iter()
+        .any(|p| p.name == "self" || p.ty.contains("Self"))
+        || !item.invariants.is_empty()
+    {
+        return Err("unsupported in flux refinement subset");
+    }
     Ok(())
 }
 

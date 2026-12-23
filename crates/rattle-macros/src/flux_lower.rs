@@ -239,7 +239,22 @@ fn lower_flux_expr(
             _ => None,
         },
         Expr::Path(ep) => {
-            if ep.qself.is_some() || ep.path.segments.len() != 1 {
+            if ep.qself.is_some() {
+                return None;
+            }
+            if ep.path.segments.len() == 2 {
+                let s0 = &ep.path.segments[0];
+                let s1 = &ep.path.segments[1];
+                if !s0.arguments.is_empty() || !s1.arguments.is_empty() {
+                    return None;
+                }
+                return lower_int_bound_const(
+                    &s0.ident.to_string(),
+                    &s1.ident.to_string(),
+                    ep.path.segments[1].ident.span(),
+                );
+            }
+            if ep.path.segments.len() != 1 {
                 return None;
             }
             let seg = &ep.path.segments[0];
@@ -313,5 +328,34 @@ fn lower_flux_expr(
             Some(quote!(len(#recv_path)))
         }
         _ => None,
+    }
+}
+
+fn lower_int_bound_const(ty: &str, name: &str, span: proc_macro2::Span) -> Option<TokenStream> {
+    let val = match (ty, name) {
+        ("u8", "MIN") | ("u16", "MIN") | ("u32", "MIN") | ("u64", "MIN") | ("u128", "MIN") => "0",
+        ("u8", "MAX") => "255",
+        ("u16", "MAX") => "65535",
+        ("u32", "MAX") => "4294967295",
+        ("u64", "MAX") => "18446744073709551615",
+        ("u128", "MAX") => "340282366920938463463374607431768211455",
+        ("i8", "MIN") => "-128",
+        ("i8", "MAX") => "127",
+        ("i16", "MIN") => "-32768",
+        ("i16", "MAX") => "32767",
+        ("i32", "MIN") => "-2147483648",
+        ("i32", "MAX") => "2147483647",
+        ("i64", "MIN") => "-9223372036854775808",
+        ("i64", "MAX") => "9223372036854775807",
+        ("i128", "MIN") => "-170141183460469231731687303715884105728",
+        ("i128", "MAX") => "170141183460469231731687303715884105727",
+        _ => return None,
+    };
+    if let Some(pos) = val.strip_prefix('-') {
+        let lit = syn::LitInt::new(pos, span);
+        Some(quote!(-#lit))
+    } else {
+        let lit = syn::LitInt::new(val, span);
+        Some(quote!(#lit))
     }
 }

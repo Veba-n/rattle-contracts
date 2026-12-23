@@ -328,6 +328,30 @@ fn match_line_to_item<'a>(
     LineItemMatch::None
 }
 
+/// Parses the Creusot v0.16 summary line: `Proved (3 files) ✔`.
+fn parse_creusot_proved_files(text: &str) -> Option<usize> {
+    for raw in text.lines() {
+        let line = raw.trim();
+        let Some(rest) = line.strip_prefix("Proved (") else {
+            continue;
+        };
+        let mut it = rest.split_whitespace();
+        let Some(num_s) = it.next() else {
+            continue;
+        };
+        let Some(unit) = it.next() else {
+            continue;
+        };
+        if (unit.starts_with("file)") || unit.starts_with("files)"))
+            && let Ok(n) = num_s.parse::<usize>()
+            && n > 0
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
 #[must_use]
 pub fn parse_creusot_output(
     stdout: &str,
@@ -430,6 +454,20 @@ pub fn parse_creusot_output(
                     )),
                 ),
             );
+        }
+        return out;
+    }
+
+    if exit_ok
+        && !global_failure
+        && !global_unknown
+        && !per_item
+            .values()
+            .any(|s| matches!(s, ProofStatus::Counterexample | ProofStatus::Inconclusive))
+        && parse_creusot_proved_files(&combined).is_some()
+    {
+        for item in items {
+            out.insert(item.id.clone(), (ProofStatus::Proved, None));
         }
         return out;
     }
@@ -572,5 +610,18 @@ mod tests {
         let res_q = parse_creusot_output(qualified, "", true, &[&a, &b]);
         assert_eq!(res_q[&a.id].0, ProofStatus::Proved);
         assert_eq!(res_q[&b.id].0, ProofStatus::Inconclusive);
+    }
+
+    #[test]
+    fn parses_creusot_v016_proved_files_summary() {
+        let a = mk_contracted("src::lib::inc_bounded");
+        let b = mk_contracted("src::lib::clamp_u32");
+        let real_ok = "Warning: inexistent file in source location\nProved (3 files) ✔\n";
+        let res = parse_creusot_output(real_ok, "", true, &[&a, &b]);
+        assert_eq!(res[&a.id].0, ProofStatus::Proved);
+        assert_eq!(res[&b.id].0, ProofStatus::Proved);
+
+        let fail_exit = parse_creusot_output("Proved (3 files) ✔\n", "", false, &[&a]);
+        assert_eq!(fail_exit[&a.id].0, ProofStatus::Inconclusive);
     }
 }
