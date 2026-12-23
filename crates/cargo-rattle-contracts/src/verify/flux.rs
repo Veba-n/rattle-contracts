@@ -23,7 +23,7 @@ impl VerifierBackend for FluxBackend {
     }
 
     fn probe_version(&self, root: &Path, bin_override: Option<&Path>) -> Result<String, String> {
-        let cmd = build_flux_command(bin_override);
+        let cmd = build_flux_probe_command(bin_override);
         let label = bin_override.map_or_else(
             || "`cargo flux`".to_owned(),
             |p| format!("`{}`", p.display()),
@@ -94,7 +94,7 @@ impl VerifierBackend for FluxBackend {
                 Some("missing [package.metadata.flux] enabled = true".to_owned()),
             );
         }
-        let cmd = build_flux_command(opts.resolved_verifier_bin());
+        let cmd = build_flux_command(root, opts.resolved_verifier_bin());
         let Ok((stdout, stderr, exit_ok, timed_out)) =
             run_command_with_timeout(cmd, root, "Flux", opts.timeout_secs)
         else {
@@ -111,7 +111,11 @@ impl VerifierBackend for FluxBackend {
         }
         let combined = format!("{stdout}\n{stderr}");
         let lower = combined.to_ascii_lowercase();
-        if combined.contains("error[E0999]") || lower.contains("refinement type error") {
+        if combined.contains("error[E0999]")
+            || combined.contains("error[FLUX]")
+            || lower.contains("refinement type error")
+            || lower.contains("postcondition might not hold")
+        {
             return (
                 ProofStatus::Counterexample,
                 Some("Flux reported refinement type error".to_owned()),
@@ -188,7 +192,7 @@ impl VerifierBackend for FluxBackend {
             return Some(Ok(results));
         }
 
-        let cmd = build_flux_command(opts.resolved_verifier_bin());
+        let cmd = build_flux_command(root, opts.resolved_verifier_bin());
         let (stdout, stderr, exit_ok, timed_out) =
             match run_command_with_timeout(cmd, root, "Flux", opts.timeout_secs) {
                 Ok(v) => v,
@@ -214,7 +218,20 @@ impl VerifierBackend for FluxBackend {
     }
 }
 
-fn build_flux_command(bin_override: Option<&Path>) -> Command {
+fn has_flux_feature(root: &Path) -> bool {
+    let cargo_toml = root.join("Cargo.toml");
+    let Ok(content) =
+        crate::config::read_to_string_bounded(&cargo_toml, crate::config::MAX_SOURCE_BYTES)
+    else {
+        return false;
+    };
+    let Ok(val) = content.parse::<toml::Value>() else {
+        return false;
+    };
+    val.get("features").and_then(|f| f.get("flux")).is_some()
+}
+
+fn build_flux_probe_command(bin_override: Option<&Path>) -> Command {
     match bin_override {
         Some(bin) => Command::new(bin),
         None => {
@@ -223,6 +240,14 @@ fn build_flux_command(bin_override: Option<&Path>) -> Command {
             cmd
         }
     }
+}
+
+fn build_flux_command(root: &Path, bin_override: Option<&Path>) -> Command {
+    let mut cmd = build_flux_probe_command(bin_override);
+    if bin_override.is_none() && has_flux_feature(root) {
+        cmd.args(["--features", "flux"]);
+    }
+    cmd
 }
 
 fn has_disallowed_method_call(clause: &str) -> bool {
@@ -351,8 +376,10 @@ pub fn parse_flux_output(
 ) -> BTreeMap<String, (ProofStatus, Option<String>)> {
     let combined = format!("{stdout}\n{stderr}");
     let lower = combined.to_ascii_lowercase();
-    let has_refinement_err =
-        combined.contains("error[E0999]") || lower.contains("refinement type error");
+    let has_refinement_err = combined.contains("error[E0999]")
+        || combined.contains("error[FLUX]")
+        || lower.contains("refinement type error")
+        || lower.contains("postcondition might not hold");
 
     let mut cex_items: BTreeSet<String> = BTreeSet::new();
     let mut in_refinement_block = false;
@@ -364,7 +391,11 @@ pub fn parse_flux_output(
             continue;
         }
         let line_lower = line.to_ascii_lowercase();
-        if line.contains("error[E0999]") || line_lower.contains("refinement type error") {
+        if line.contains("error[E0999]")
+            || line.contains("error[FLUX]")
+            || line_lower.contains("refinement type error")
+            || line_lower.contains("postcondition might not hold")
+        {
             in_refinement_block = true;
         } else if line.starts_with("error[") || line.starts_with("error:") {
             in_refinement_block = false;
@@ -413,29 +444,40 @@ pub fn parse_flux_output(
                 out.insert(item.id.clone(), (ProofStatus::Proved, None));
             }
         } else {
+            let tail: String = {
+                let flat = combined.split_whitespace().collect::<Vec<_>>().join(" ");
+                let skip = flat.chars().count().saturating_sub(400);
+                flat.chars().skip(skip).collect()
+            };
+            let detail = if tail.is_empty() {
+                "Flux exited 0 without explicit verification output (fail-closed)".to_owned()
+            } else {
+                format!("Flux exited 0 without explicit verification output (fail-closed): {tail}")
+            };
             for item in items {
                 out.insert(
                     item.id.clone(),
-                    (
-                        ProofStatus::Inconclusive,
-                        Some(
-                            "Flux exited 0 without explicit verification output (fail-closed)"
-                                .to_owned(),
-                        ),
-                    ),
+                    (ProofStatus::Inconclusive, Some(detail.clone())),
                 );
             }
         }
         return out;
     }
 
+    let tail: String = {
+        let flat = combined.split_whitespace().collect::<Vec<_>>().join(" ");
+        let skip = flat.chars().count().saturating_sub(400);
+        flat.chars().skip(skip).collect()
+    };
+    let detail = if tail.is_empty() {
+        "Flux exited with non-zero status or compiler error".to_owned()
+    } else {
+        format!("Flux exited with non-zero status or compiler error: {tail}")
+    };
     for item in items {
         out.insert(
             item.id.clone(),
-            (
-                ProofStatus::Inconclusive,
-                Some("Flux exited with non-zero status or compiler error".to_owned()),
-            ),
+            (ProofStatus::Inconclusive, Some(detail.clone())),
         );
     }
     out

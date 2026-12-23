@@ -16,19 +16,29 @@ jobs:
       - name: Install system dependencies for Creusot and Why3
         run: |
           sudo apt-get update
-          sudo apt-get install -y opam z3 libgmp-dev pkg-config autoconf m4 unzip
+          sudo apt-get install -y opam z3 libgmp-dev pkg-config autoconf m4 unzip libcairo2-dev libexpat1-dev libgtk-3-dev libgtksourceview-3.0-dev
       - name: Install pinned nightly toolchain for Creusot
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-10-26
           components: rustfmt, rustc-dev, llvm-tools
+      - name: Cache opam and Creusot v0.16.0 toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.opam
+            ~/.local/share/creusot
+            ~/.cargo/bin/cargo-creusot
+          key: creusot-v0.16.0-${{ runner.os }}-nightly-2026-10-26
       - name: Install pinned Creusot v0.16.0 toolchain
         run: |
-          opam init -y --bare --disable-sandboxing
-          opam option --global depext=false
-          rm -rf /tmp/creusot
-          git clone --depth 1 --branch v0.16.0 https://github.com/creusot-rs/creusot /tmp/creusot
-          (cd /tmp/creusot && ./INSTALL)
+          if [ ! -x "$HOME/.local/share/creusot/toolchains/nightly-2026-10-26/bin/creusot-rustc" ] || ! command -v cargo-creusot >/dev/null 2>&1; then
+            opam init -y --bare --disable-sandboxing || true
+            opam option --global depext=false
+            rm -rf /tmp/creusot
+            git clone --depth 1 --branch v0.16.0 https://github.com/creusot-rs/creusot /tmp/creusot
+            (cd /tmp/creusot && ./INSTALL)
+          fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           cargo creusot --version
       - name: Build cargo-rattle-contracts
@@ -40,6 +50,9 @@ jobs:
           sed -i 's|../../crates/rattle-contracts|'"$PWD"'/crates/rattle-contracts|' /tmp/formal_core_creusot/Cargo.toml
           sed -i 's/features = \["runtime-checks-debug"\]/features = ["runtime-checks-debug", "creusot"]/' /tmp/formal_core_creusot/Cargo.toml
           (cd /tmp/formal_core_creusot && cargo add creusot-std --git https://github.com/creusot-rs/creusot --tag v0.16.0)
+          echo "=== RAW cargo creusot prove ==="
+          (cd /tmp/formal_core_creusot && cargo creusot prove 2>&1) || true
+          echo "=== rattle-contracts verify --backend creusot ==="
           cargo run -p cargo-rattle-contracts -- verify --root /tmp/formal_core_creusot --backend creusot --manifest target/formal-core-creusot.json --format text
       - name: Run rattle-contracts Creusot verification bridge (negative mutant)
         run: |

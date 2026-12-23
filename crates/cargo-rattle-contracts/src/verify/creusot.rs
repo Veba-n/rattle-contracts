@@ -417,13 +417,26 @@ pub fn parse_creusot_output(
                 ProofStatus::Inconclusive,
                 Some("Creusot proof inconclusive (unknown/timeout)".to_owned()),
             ),
-            _ => (
-                ProofStatus::Inconclusive,
-                Some(format!(
-                    "Creusot output missing proof goal result for `{}` (fail-closed)",
-                    item.id
-                )),
-            ),
+            _ => {
+                let tail: String = {
+                    let combined = format!("{stdout}\n{stderr}");
+                    let flat = combined.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let skip = flat.chars().count().saturating_sub(400);
+                    flat.chars().skip(skip).collect()
+                };
+                let detail = if tail.is_empty() {
+                    format!(
+                        "Creusot output missing proof goal result for `{}` (fail-closed)",
+                        item.id
+                    )
+                } else {
+                    format!(
+                        "Creusot output missing proof goal result for `{}` (fail-closed): {tail}",
+                        item.id
+                    )
+                };
+                (ProofStatus::Inconclusive, Some(detail))
+            }
         };
         out.insert(item.id.clone(), res);
     }

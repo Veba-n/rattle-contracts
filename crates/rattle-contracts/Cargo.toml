@@ -6,7 +6,6 @@ rust-version = "1.71"
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 description = "Stable-Rust Design-by-Contract facade inspired by Anthropic's Rattle (no_std compatible)"
 keywords.workspace = true

@@ -27,21 +27,46 @@ jobs:
         with:
           toolchain: nightly-2026-11-23
           components: rust-src, rustc-dev, llvm-tools
+      - name: Cache liquid-fixpoint and Flux binaries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.local/bin/fixpoint
+            ~/.flux
+            ~/.stack
+            ~/.cargo/bin/cargo-flux
+            ~/.cargo/bin/flux
+            ~/.cargo/bin/flux-driver
+          key: flux-nightly-2026-11-23-${{ runner.os }}
       - name: Install liquid-fixpoint and Flux (cargo xtask install)
         run: |
-          git clone --depth 1 https://github.com/ucsd-progsys/liquid-fixpoint.git /tmp/liquid-fixpoint
-          (cd /tmp/liquid-fixpoint && stack install)
-          git clone --depth 1 https://github.com/flux-rs/flux.git /tmp/flux
-          (cd /tmp/flux && cargo xtask install)
+          if [ ! -x "$HOME/.local/bin/fixpoint" ]; then
+            rm -rf /tmp/liquid-fixpoint
+            git clone --depth 1 https://github.com/ucsd-progsys/liquid-fixpoint.git /tmp/liquid-fixpoint
+            (cd /tmp/liquid-fixpoint && stack install)
+          fi
+          if ! command -v cargo-flux >/dev/null 2>&1; then
+            rm -rf /tmp/flux
+            git clone --depth 1 https://github.com/flux-rs/flux.git /tmp/flux
+            (cd /tmp/flux && cargo xtask install)
+          fi
       - name: Build cargo-rattle-contracts
         run: cargo build -p cargo-rattle-contracts
       - name: Run rattle-contracts Flux verification bridge (positive)
-        run: cargo run -p cargo-rattle-contracts -- verify --root examples/formal_core --backend flux --manifest target/formal-core-flux.json --format text
+        run: |
+          rm -rf /tmp/formal_core_flux
+          cp -r examples/formal_core /tmp/formal_core_flux
+          sed -i 's|../../crates/rattle-contracts|'"$PWD"'/crates/rattle-contracts|' /tmp/formal_core_flux/Cargo.toml
+          sed -i 's/features = \["runtime-checks-debug"\]/features = ["runtime-checks-debug", "flux"]/' /tmp/formal_core_flux/Cargo.toml
+          (cd /tmp/formal_core_flux && cargo add flux-rs --git https://github.com/flux-rs/flux.git)
+          echo "=== RAW cargo flux ==="
+          (cd /tmp/formal_core_flux && cargo flux --features flux 2>&1) || true
+          echo "=== rattle-contracts verify --backend flux ==="
+          cargo run -p cargo-rattle-contracts -- verify --root /tmp/formal_core_flux --backend flux --manifest target/formal-core-flux.json --format text
       - name: Run rattle-contracts Flux verification bridge (negative mutant)
         run: |
           rm -rf /tmp/formal_core_neg
-          cp -r examples/formal_core /tmp/formal_core_neg
-          sed -i 's|../../crates/rattle-contracts|'"$PWD"'/crates/rattle-contracts|' /tmp/formal_core_neg/Cargo.toml
+          cp -r /tmp/formal_core_flux /tmp/formal_core_neg
           sed -i 's/ensures(ret == x + 1 && ret > 0)/ensures(ret == x + 2)/' /tmp/formal_core_neg/src/lib.rs
           if cargo run -p cargo-rattle-contracts -- verify --root /tmp/formal_core_neg --backend flux --format text; then
             echo "::error::Expected Flux verification to fail on mutated postcondition"

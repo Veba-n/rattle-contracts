@@ -6,7 +6,6 @@ rust-version = "1.71"
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 description = "Canonical contract IR, deterministic JSON manifest, and PR diff engine for rattle-contracts"
 keywords.workspace = true

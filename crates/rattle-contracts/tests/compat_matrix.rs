@@ -1,3 +1,4 @@
+#![allow(unknown_lints, unexpected_cfgs)]
 // Intentionally NO `use rattle_contracts::prelude::*;` to verify fully-qualified
 // non-prelude macro and attribute paths across Edition 2021/2024 callers.
 
