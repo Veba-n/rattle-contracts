@@ -45,7 +45,7 @@ Hedefinize göre aşağıdaki okuma yolunu izleyebilirsiniz:
 
 ## `v0.6.0` Doğrulama Matrisi Özeti
 
-- **Hibrit katmanlar:** Çalışma zamanı (`runtime-checks-debug` / `runtime-checks`), statik politika (`check`), özellik tabanlı test (`proptest`), Kani CBMC sınırlı model denetimi (`kani` Mod A / `kani-contracts` Mod B + `verify` + `--require-proved`, [`.github/workflows/kani.yml`](https://github.com/Veba-n/rattle-contracts/blob/main/.github/workflows/kani.yml)) ve `v0.6.0` tümdengelimli/inceltme köprüleri (`creusot`, `flux`, `verus`; advisory CI: `continue-on-error: true`).
+- **Hibrit katmanlar:** Çalışma zamanı (`runtime-checks-debug` / `runtime-checks`), statik politika (`check`), özellik tabanlı test (`proptest`), Kani CBMC sınırlı model denetimi (`kani` Mod A / `kani-contracts` Mod B + `verify` + `--require-proved`, [`.github/workflows/kani.yml`](https://github.com/Veba-n/rattle-contracts/blob/main/.github/workflows/kani.yml)) ve gerçek araçlarla engelleyici CI'da doğrulanan (pozitif + negatif mutant) tümdengelimli/inceltme köprüleri (`creusot`, `flux`, `verus`: [`creusot.yml`](https://github.com/Veba-n/rattle-contracts/blob/main/.github/workflows/creusot.yml), [`flux.yml`](https://github.com/Veba-n/rattle-contracts/blob/main/.github/workflows/flux.yml), [`verus.yml`](https://github.com/Veba-n/rattle-contracts/blob/main/.github/workflows/verus.yml)).
 - **Platformlar:** Linux, macOS, Windows.
 - **Derleyiciler ve MSRV:** Kütüphaneler `rustc 1.71+` (Edition 2021; `defmt` için `1.81+`), CLI `rustc 1.88+` (Edition 2024), `core-contracts` ve `rattle-lint` nightly.
 - **Hedef mimariler:** `thumbv6m-none-eabi`, `thumbv7em-none-eabihf`, `wasm32-unknown-unknown`.

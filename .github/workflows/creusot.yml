@@ -1,4 +1,4 @@
-name: Creusot Verification (Advisory)
+name: Creusot Verification
 
 on:
   push:
@@ -9,8 +9,6 @@ on:
 jobs:
   creusot:
     runs-on: ubuntu-latest
-    # Advisory until Creusot CI is verified green on a pinned toolchain/container image.
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - name: Install system dependencies for Creusot and Why3
@@ -63,8 +61,17 @@ jobs:
           sed -i 's/ensures(ret == x + 1 && ret > 0)/ensures(ret == x + 2)/' /tmp/formal_core_neg/src/lib.rs
           echo "=== RAW cargo creusot (negative mutant) ==="
           (cd /tmp/formal_core_neg && cargo creusot 2>&1) || true
-          if cargo run -p cargo-rattle-contracts -- verify --root /tmp/formal_core_neg --backend creusot --format text; then
+          set +e
+          OUT=$(cargo run -p cargo-rattle-contracts -- verify --root /tmp/formal_core_neg --backend creusot --format text 2>&1)
+          RC=$?
+          set -e
+          echo "$OUT"
+          if [ "$RC" -eq 0 ]; then
             echo "::error::Expected Creusot verification to fail on mutated postcondition"
+            exit 1
+          fi
+          if ! echo "$OUT" | grep -q 'error\[proof_counterexample\]' || ! echo "$OUT" | grep -q 'counterexamples=1'; then
+            echo "::error::Expected Creusot mutant to fail specifically with proof_counterexample (counterexamples=1)"
             exit 1
           fi
       - uses: actions/upload-artifact@v4

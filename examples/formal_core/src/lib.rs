@@ -1,4 +1,5 @@
 #![no_std]
+#![allow(unknown_lints, unexpected_cfgs)]
 
 use rattle_contracts::prelude::*;
 

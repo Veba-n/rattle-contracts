@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- Creusot `v0.16.0` compatibility: updated Pearlite lowering paths to `::creusot_std::*`, added `CreusotIntLifter` (`(#lit).into()`), wrapped verified function bodies with `#pure_block`, used `--help` probe (v0.16 rejects `--version`), removed deprecated `prove` arg, classified compile errors as `Inconclusive`, and parsed `Proved (N files) ✔` summaries.
+- Flux (`nightly-2026-11-23`) compatibility: passed `RUSTFLAGS="--cfg flux"` and `--features flux`, parsed ANSI-stripped `summary. N functions processed: M checked; T trusted; I ignored.` lines (`checked > 0 && trusted == 0`), classified `error[FLUX]` / `error[E0999]` / `postcondition cannot be proved` as `Counterexample`, added `lower_int_bound_const` for `{u,i}{8..128}::{MIN,MAX}` bounds, and skipped `self`/`Self`/invariants from refinement eligibility.
+- Preserved caller-set explicit `cmd.get_envs()` overrides across `env_clear()` in verifier subprocess execution.
+- Silenced `unexpected_cfgs` warnings in `examples/formal_core/src/lib.rs` and `compat_matrix.rs`; removed redundant `package.homepage` across workspace manifests.
+
+### Changed
+- Promoted `creusot.yml`, `flux.yml`, and `verus.yml` from advisory (`continue-on-error: true`) to **blocking** CI workflows after real upstream tool verification on `examples/formal_core` (positive `proved=3`, negative mutant `error[proof_counterexample]` / `counterexamples=1`). Negative mutant steps now assert both non-zero exit and `error[proof_counterexample]` (`counterexamples=1`).
+- Added `actions/cache@v4` caching for Creusot (`opam` + `v0.16.0` toolchain) and Flux (`liquid-fixpoint` + `cargo-flux`).
+- Updated `README.md`, `README.tr.md`, `docs/tr/README.md`, and `docs/adoption-cookbook.md` to reflect 5/5 blocking verified workflows.
+
 ## [0.6.1] - 2026-12-22
 
 ### Security
