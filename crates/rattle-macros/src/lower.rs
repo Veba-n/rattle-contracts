@@ -721,13 +721,14 @@ fn lower_fn_with_type_invariant(
 
     if cfg!(feature = "creusot") {
         for req in &contracts.requires {
-            let expr = &req.expr;
+            let expr = creusot_lift_unsuffixed_ints(&req.expr);
             item_fn.attrs.push(syn::parse_quote!(
                 #[cfg_attr(creusot, ::creusot_std::macros::requires(#expr))]
             ));
         }
         for ens in &pre_old_ensures {
-            let creusot_ens = rename_bare_ident(&ens.expr, "ret", quote!(result));
+            let creusot_ens =
+                creusot_lift_unsuffixed_ints(&rename_bare_ident(&ens.expr, "ret", quote!(result)));
             item_fn.attrs.push(syn::parse_quote!(
                 #[cfg_attr(creusot, ::creusot_std::macros::ensures(#creusot_ens))]
             ));
@@ -1296,6 +1297,48 @@ impl VisitMut for LoopControlRewriter {
                     apostrophe: b.break_token.span(),
                     ident: self.outer_lifetime.ident.clone(),
                 });
+                return;
+            }
+        }
+        visit_mut::visit_expr_mut(self, node);
+    }
+}
+
+/// Converts unsuffixed integer literals to `(#lit).into()` inside Pearlite binary
+/// expressions where the sibling is not also an unsuffixed integer literal, matching
+/// Creusot v0.16 (`Int: Into<$int>`).
+fn creusot_lift_unsuffixed_ints(expr: &Expr) -> Expr {
+    let mut out = expr.clone();
+    CreusotIntLifter.visit_expr_mut(&mut out);
+    out
+}
+
+fn is_unsuffixed_int_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Lit(el) => matches!(&el.lit, syn::Lit::Int(li) if li.suffix().is_empty()),
+        Expr::Unary(eu) if matches!(eu.op, syn::UnOp::Neg(_)) => is_unsuffixed_int_expr(&eu.expr),
+        Expr::Group(g) => is_unsuffixed_int_expr(&g.expr),
+        _ => false,
+    }
+}
+
+struct CreusotIntLifter;
+
+impl VisitMut for CreusotIntLifter {
+    fn visit_expr_mut(&mut self, node: &mut Expr) {
+        if let Expr::Binary(b) = node {
+            let left_lit = is_unsuffixed_int_expr(&b.left);
+            let right_lit = is_unsuffixed_int_expr(&b.right);
+            if left_lit && !right_lit {
+                let l = &*b.left;
+                *b.left = syn::parse_quote!((#l).into());
+                self.visit_expr_mut(&mut b.right);
+                return;
+            }
+            if right_lit && !left_lit {
+                let r = &*b.right;
+                *b.right = syn::parse_quote!((#r).into());
+                self.visit_expr_mut(&mut b.left);
                 return;
             }
         }

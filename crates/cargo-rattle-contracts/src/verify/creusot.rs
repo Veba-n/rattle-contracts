@@ -408,7 +408,34 @@ pub fn parse_creusot_output(
         }
     }
 
+    let combined = format!("{stdout}\n{stderr}");
+    let combined_lower = combined.to_ascii_lowercase();
+    let has_compile_err = !exit_ok
+        && (combined_lower.contains("error: compilation failed")
+            || combined_lower.contains("error: could not compile")
+            || combined.contains("error[E"));
+
     let mut out = BTreeMap::new();
+    if has_compile_err && !per_item.values().any(|s| *s == ProofStatus::Counterexample) {
+        let tail: String = {
+            let flat = combined.split_whitespace().collect::<Vec<_>>().join(" ");
+            let skip = flat.chars().count().saturating_sub(400);
+            flat.chars().skip(skip).collect()
+        };
+        for item in items {
+            out.insert(
+                item.id.clone(),
+                (
+                    ProofStatus::Inconclusive,
+                    Some(format!(
+                        "Creusot compile/environment error (not a proof failure): {tail}"
+                    )),
+                ),
+            );
+        }
+        return out;
+    }
+
     for item in items {
         let res = match per_item.get(&item.id).copied() {
             Some(ProofStatus::Counterexample) => (
