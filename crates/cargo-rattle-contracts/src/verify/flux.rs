@@ -346,8 +346,60 @@ fn has_flux_metadata_enabled(root: &Path) -> bool {
         == Some(true)
 }
 
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Parses the final real Flux driver summary line:
+/// `summary. 3 functions processed: 3 checked; 0 trusted; 0 ignored. 5 constraints solved.`
+fn parse_last_flux_summary(text: &str) -> Option<(usize, usize)> {
+    let clean = strip_ansi(text);
+    let mut last = None;
+    for raw in clean.lines() {
+        let lower = raw.trim().to_ascii_lowercase();
+        if !lower.contains("functions processed:") || !lower.contains("constraints solved") {
+            continue;
+        }
+        let mut checked = None;
+        let mut trusted = None;
+        for part in lower.split([':', ';', '.']) {
+            let mut it = part.split_whitespace();
+            if let (Some(num_s), Some(label)) = (it.next(), it.next())
+                && let Ok(n) = num_s.parse::<usize>()
+            {
+                if label == "checked" {
+                    checked = Some(n);
+                } else if label == "trusted" {
+                    trusted = Some(n);
+                }
+            }
+        }
+        if let (Some(c), Some(t)) = (checked, trusted) {
+            last = Some((c, t));
+        }
+    }
+    last
+}
+
 fn has_flux_verification_evidence(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
+    if let Some((checked, trusted)) = parse_last_flux_summary(text) {
+        return checked > 0 && trusted == 0;
+    }
+    let lower = strip_ansi(text).to_ascii_lowercase();
     lower.contains("flux: verified")
         || lower.contains("flux checked")
         || lower.contains("0 refinement errors")
@@ -549,6 +601,15 @@ mod tests {
         let err_out = "error[E0999]: refinement type error\n --> src/lib.rs:10:5\n";
         let res_err = parse_flux_output("", err_out, false, &[&a]);
         assert_eq!(res_err[&a.id].0, ProofStatus::Counterexample);
+
+        let real_flux_ok = "\x1b[1msummary.\x1b[0m 60 functions processed: 2 checked; 58 trusted; 0 ignored. 0 constraints solved. Finished in 34.97ms\n\
+\x1b[1msummary.\x1b[0m 3 functions processed: 3 checked; 0 trusted; 0 ignored. 5 constraints solved. Finished in 103.10ms\n";
+        let res_real = parse_flux_output("", real_flux_ok, true, &[&a]);
+        assert_eq!(res_real[&a.id].0, ProofStatus::Proved);
+
+        let real_flux_trusted = "summary. 3 functions processed: 0 checked; 3 trusted; 0 ignored. 0 constraints solved.\n";
+        let res_trusted = parse_flux_output("", real_flux_trusted, true, &[&a]);
+        assert_eq!(res_trusted[&a.id].0, ProofStatus::Inconclusive);
     }
 
     #[test]
