@@ -52,8 +52,8 @@ jobs:
           sed -i 's/features = \["runtime-checks-debug"\]/features = ["runtime-checks-debug", "creusot"]/' /tmp/formal_core_creusot/Cargo.toml
           (cd /tmp/formal_core_creusot && cargo add creusot-std --git https://github.com/creusot-rs/creusot --tag v0.16.0)
           (cd /tmp/formal_core_creusot && cargo creusot init)
-          echo "=== RAW cargo creusot prove ==="
-          (cd /tmp/formal_core_creusot && cargo creusot prove 2>&1) || true
+          echo "=== RAW cargo creusot ==="
+          (cd /tmp/formal_core_creusot && cargo creusot 2>&1) || true
           echo "=== rattle-contracts verify --backend creusot ==="
           cargo run -p cargo-rattle-contracts -- verify --root /tmp/formal_core_creusot --backend creusot --manifest target/formal-core-creusot.json --format text
       - name: Run rattle-contracts Creusot verification bridge (negative mutant)
@@ -61,6 +61,8 @@ jobs:
           rm -rf /tmp/formal_core_neg
           cp -r /tmp/formal_core_creusot /tmp/formal_core_neg
           sed -i 's/ensures(ret == x + 1 && ret > 0)/ensures(ret == x + 2)/' /tmp/formal_core_neg/src/lib.rs
+          echo "=== RAW cargo creusot (negative mutant) ==="
+          (cd /tmp/formal_core_neg && cargo creusot 2>&1) || true
           if cargo run -p cargo-rattle-contracts -- verify --root /tmp/formal_core_neg --backend creusot --format text; then
             echo "::error::Expected Creusot verification to fail on mutated postcondition"
             exit 1

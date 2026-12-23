@@ -108,8 +108,7 @@ impl VerifierBackend for CreusotBackend {
         let Some(_) = harness.harness_name.as_deref() else {
             return (ProofStatus::Skipped, harness.skip_reason.clone());
         };
-        let mut cmd = build_creusot_command(opts.resolved_verifier_bin());
-        cmd.arg("prove");
+        let cmd = build_creusot_command(opts.resolved_verifier_bin());
         let Ok((stdout, stderr, exit_ok, timed_out)) =
             run_command_with_timeout(cmd, root, "Creusot", opts.timeout_secs)
         else {
@@ -195,10 +194,9 @@ impl VerifierBackend for CreusotBackend {
             return Some(Ok(results));
         }
 
-        let mut cmd = build_creusot_command(opts.resolved_verifier_bin());
-        cmd.arg("prove");
+        let cmd = build_creusot_command(opts.resolved_verifier_bin());
         let (stdout, stderr, exit_ok, timed_out) =
-            match run_command_with_timeout(cmd, root, "Creusot (`prove`)", opts.timeout_secs) {
+            match run_command_with_timeout(cmd, root, "Creusot", opts.timeout_secs) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
