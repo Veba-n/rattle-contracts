@@ -15,7 +15,7 @@
 >
 > **English Docs:** [DSL & CLI Reference](https://github.com/Veba-n/rattle-contracts/blob/main/docs/dsl-reference.md) · [Adoption Cookbook](https://github.com/Veba-n/rattle-contracts/blob/main/docs/adoption-cookbook.md) · [Architecture](https://github.com/Veba-n/rattle-contracts/blob/main/docs/architecture.md) · [Examples Walkthrough](https://github.com/Veba-n/rattle-contracts/blob/main/docs/examples-walkthrough.md) · [Ecosystem & Migration](https://github.com/Veba-n/rattle-contracts/blob/main/docs/ecosystem-and-migration.md)
 
-Stabil Rust için tasarlanmış **Hibrit Design-by-Contract ve Biçimsel Doğrulama Köprüsü (Hybrid Design-by-Contract & Formal Verification Bridge)** (`v0.6.1`, kütüphaneler için **`1.71+`** Edition 2021, CLI için **`1.88+`** Edition 2024):
+Stabil Rust için tasarlanmış **Hibrit Design-by-Contract ve Biçimsel Doğrulama Köprüsü (Hybrid Design-by-Contract & Formal Verification Bridge)** (`v0.6.2`, kütüphaneler için **`1.71+`** Edition 2021, CLI için **`1.88+`** Edition 2024):
 
 - **`rattle-core` (`#![no_std]`)**: Zorunlu `alloc` bağımlılığı olmadan `ContractViolation` telemetrisi, `custom-handler`, `audit-only` ve isteğe bağlı `log` / `tracing` / `defmt` / `portable-atomic` arka uçları.
 - **`rattle-macros`**: `#[contract]`, `#[requires]`, `#[ensures]`, `#[invariant]`, `#[loop_invariant]`, `#[spec]`, `#[spec_fn]`, `#[opaque]`, `#[exempt]`, `loop_check!` makroları ve `kani` feature'ı ile Mod A `#[cfg(kani)]` indirgemesi (`kani::assume`, `kani::assert`, `kani::cover!("rattle_post_reachable")`).

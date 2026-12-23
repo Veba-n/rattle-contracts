@@ -1,6 +1,6 @@
 # `rattle-contracts` Agent Plugin (Antigravity & Claude Code)
 
-One-unit skill and rule bundle for driving [`rattle-contracts`](https://github.com/Veba-n/rattle-contracts) (`v0.6.1`) inside AI coding agents.
+One-unit skill and rule bundle for driving [`rattle-contracts`](https://github.com/Veba-n/rattle-contracts) (`v0.6.2`) inside AI coding agents.
 
 ## Claude Code (Marketplace Install)
 

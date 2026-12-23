@@ -2,7 +2,7 @@
 
 # Gerçek Dünya Kullanım Tarifleri
 
-`rattle-contracts` (`v0.6.1`) sürümünü sıfırdan başlatılan kütüphanelerde, çoklu crate çalışma alanlarında, 50.000 satırlık eski kod tabanlarında, `#![no_std]` gömülü hedeflerde, `async`/`unsafe` kodlarda, `proptest` / `kani` / `verify` biçimsel doğrulamalarında ve GitHub Actions CI hatlarında doğrudan kopyalayıp uygulayabileceğiniz tarifler.
+`rattle-contracts` (`v0.6.2`) sürümünü sıfırdan başlatılan kütüphanelerde, çoklu crate çalışma alanlarında, 50.000 satırlık eski kod tabanlarında, `#![no_std]` gömülü hedeflerde, `async`/`unsafe` kodlarda, `proptest` / `kani` / `verify` biçimsel doğrulamalarında ve GitHub Actions CI hatlarında doğrudan kopyalayıp uygulayabileceğiniz tarifler.
 
 ---
 
@@ -19,7 +19,7 @@ edition = "2021"
 rust-version = "1.71"
 
 [dependencies]
-rattle-contracts = "0.6.1"
+rattle-contracts = "0.6.2"
 ```
 
 ```rust
@@ -148,7 +148,7 @@ Büyük bir repoda tek seferde yüzlerce fonksiyona sözleşme eklemek PR'ları 
 
 ```toml
 [dependencies]
-rattle-contracts = { version = "0.6.1", default-features = false, features = [
+rattle-contracts = { version = "0.6.2", default-features = false, features = [
   "runtime-checks",
   "audit-only",
   "custom-handler",
@@ -191,7 +191,7 @@ Yerel `target_has_atomic = "ptr"` desteğine sahip hedeflerde `custom-handler` i
 
 ```toml
 [dependencies]
-rattle-contracts = { version = "0.6.1", default-features = false, features = [
+rattle-contracts = { version = "0.6.2", default-features = false, features = [
   "runtime-checks-debug",
   "custom-handler",
   "tracing",
@@ -386,7 +386,7 @@ jobs:
 
 `rattle-contracts`, `contracts` crate'ine yakın ergonomi sunarken stabil statik denetim, ratchet baseline ve `#![no_std]` desteği ekler:
 
-| `contracts` (`0.6.11`) | `rattle-contracts` (`0.6.1`) | Notlar |
+| `contracts` (`0.6.11`) | `rattle-contracts` (`0.6.2`) | Notlar |
 | :--- | :--- | :--- |
 | `#[requires(x > 0)]` | `#[requires(x > 0)]` | İsteğe bağlı mesaj destekli: `#[requires(x > 0, "positive")]` |
 | `#[ensures(ret > x)]` | `#[ensures(ret > x)]` | Dönüş değeri `ret` olarak bağlanır |

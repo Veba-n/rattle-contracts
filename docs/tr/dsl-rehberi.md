@@ -2,7 +2,7 @@
 
 # DSL, Yapılandırma (`rattle.toml`) ve CLI Başvuru Rehberi
 
-`rattle-contracts` (`v0.6.1`) için tüm proc-macro özniteliklerinin, ifade operatörlerinin, Mod A `#[cfg(kani)]` biçimsel doğrulama indirgemesinin, saflık/anti-gaming kurallarının, `rattle.toml` (`[policy]`, `[ratchet]`, `[paths]`, `[verify]`) / `ProofStatus` / `rattle-baseline.json` şemalarının ve `cargo rattle-contracts` CLI alt komutlarının eksiksiz başvuru kaynağı.
+`rattle-contracts` (`v0.6.2`) için tüm proc-macro özniteliklerinin, ifade operatörlerinin, Mod A `#[cfg(kani)]` biçimsel doğrulama indirgemesinin, saflık/anti-gaming kurallarının, `rattle.toml` (`[policy]`, `[ratchet]`, `[paths]`, `[verify]`) / `ProofStatus` / `rattle-baseline.json` şemalarının ve `cargo rattle-contracts` CLI alt komutlarının eksiksiz başvuru kaynağı.
 
 ---
 

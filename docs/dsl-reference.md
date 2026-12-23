@@ -1,6 +1,6 @@
 # DSL, Configuration & CLI Reference
 
-Complete reference for `rattle-contracts` (`0.6.1`) attributes, expression operators, Mode A `#[cfg(kani)]` formal verification lowering, static purity/anti-gaming checks, `rattle.toml` configuration (`[policy]`, `[ratchet]`, `[paths]`, `[verify]`), manifest/`ProofStatus`/baseline schemas, and `cargo rattle-contracts` CLI flags.
+Complete reference for `rattle-contracts` (`0.6.2`) attributes, expression operators, Mode A `#[cfg(kani)]` formal verification lowering, static purity/anti-gaming checks, `rattle.toml` configuration (`[policy]`, `[ratchet]`, `[paths]`, `[verify]`), manifest/`ProofStatus`/baseline schemas, and `cargo rattle-contracts` CLI flags.
 
 ---
 

@@ -2,7 +2,7 @@
 
 # `rattle-contracts` Türkçe Dokümantasyon Merkezi
 
-`rattle-contracts` (`v0.6.1`), stabil Rust projelerinde (`1.71+`) çalışma zamanı sözleşme kontrolleri, statik politika denetimi, aşamalı geçiş (ratchet), otomatik özellik testi üretimi ve Kani sınırlı model denetimi (`verify` + `ProofStatus`) sunan bir **Hibrit Design-by-Contract ve Biçimsel Doğrulama Köprüsü**dür.
+`rattle-contracts` (`v0.6.2`), stabil Rust projelerinde (`1.71+`) çalışma zamanı sözleşme kontrolleri, statik politika denetimi, aşamalı geçiş (ratchet), otomatik özellik testi üretimi ve Kani sınırlı model denetimi (`verify` + `ProofStatus`) sunan bir **Hibrit Design-by-Contract ve Biçimsel Doğrulama Köprüsü**dür.
 
 > **Not:** Bu proje Anthropic'in Rattle (`anthropics/rattle`) projesinden esinlenmiş bağımsız bir topluluk projesidir; Anthropic ile bağlantılı değildir ve Anthropic tarafından onaylanmamıştır.
 

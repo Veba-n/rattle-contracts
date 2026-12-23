@@ -1,6 +1,6 @@
 # Adoption Cookbook
 
-Copy-pasteable recipes for adopting `rattle-contracts` (`0.6.1`) in greenfield libraries, 50k-LOC legacy repositories, multi-crate workspaces, `#![no_std]` firmware, `async`/`unsafe` code, property & formal Kani verification (`verify`), and GitHub Actions CI.
+Copy-pasteable recipes for adopting `rattle-contracts` (`0.6.2`) in greenfield libraries, 50k-LOC legacy repositories, multi-crate workspaces, `#![no_std]` firmware, `async`/`unsafe` code, property & formal Kani verification (`verify`), and GitHub Actions CI.
 
 ---
 
@@ -15,7 +15,7 @@ edition = "2021"
 rust-version = "1.71"
 
 [dependencies]
-rattle-contracts = "0.6.1"
+rattle-contracts = "0.6.2"
 ```
 
 ```rust
@@ -134,7 +134,7 @@ cargo rattle-contracts baseline --update
 
 ```toml
 [dependencies]
-rattle-contracts = { version = "0.6.1", default-features = false, features = [
+rattle-contracts = { version = "0.6.2", default-features = false, features = [
   "runtime-checks",
   "audit-only",
   "custom-handler",
@@ -177,7 +177,7 @@ Targets with native `target_has_atomic = "ptr"` can use `custom-handler` without
 
 ```toml
 [dependencies]
-rattle-contracts = { version = "0.6.1", default-features = false, features = [
+rattle-contracts = { version = "0.6.2", default-features = false, features = [
   "runtime-checks-debug",
   "custom-handler",
   "tracing",
