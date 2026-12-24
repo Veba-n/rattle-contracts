@@ -20,7 +20,7 @@
 
 ## What This Proves vs. Doesn't Prove
 
-`rattle-contracts` combines runtime contracts, static policy enforcement, and bounded formal verification — without claiming unbounded static proof where none exists:
+`rattle-contracts` combines runtime contracts, static policy enforcement, and bounded formal verification, without claiming unbounded static proof where none exists:
 
 | Layer / Backend | Status | What It Proves / Checks | What It Does **Not** Prove |
 | :--- | :---: | :--- | :--- |
